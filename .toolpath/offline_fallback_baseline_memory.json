@@ -1,0 +1,24 @@
+{
+  "thresholds": {
+    "min_available_mb": 1024,
+    "max_swap_growth_mb": 256,
+    "min_memory_pressure_free_pct": 10
+  },
+  "start": {
+    "available_mb": 5981.2,
+    "swap_used_mb": 2170.6,
+    "swap_percent": 70.7,
+    "pressure_pct": 45
+  },
+  "min_available_mb": 5981.2,
+  "max_swap_used_mb": 2170.6,
+  "swap_growth_mb": 0.0,
+  "min_pressure_pct": 45,
+  "samples": 149,
+  "abort_reason": null,
+  "mode": "baseline",
+  "aborted": false,
+  "completed_scenarios": 15,
+  "total_scenarios": 15,
+  "generated_at": "2026-12-10T13:54:35.337433+00:00"
+}

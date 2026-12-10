@@ -36,6 +36,7 @@ that can be attached to a pull request.
 - The required assertions, dataset ground-truth argument matching, and a tool-call cap.
 - Six exact failure modes with stable precedence.
 - SQLite persistence in bounded batches with `gc.collect()` after each flush.
+- Per-scenario and per-turn RAM and swap guards that stop live runs before swap thrashing.
 - Streaming adapters for BFCL v3 and Glaive Function Calling v2.
 - 15 bundled coding and operations scenarios that need zero downloads.
 - CLI commands: `run`, `diff`, `inspect`, `publish`.
@@ -129,12 +130,37 @@ toolpath-eval run --suite scenarios/core_ops.yaml \
 | `--batch-size N` | SQLite flush batch size, default 32. |
 | `--max-retries N` | Retries per model call, default 2. |
 | `--request-timeout S` | Cap each model request in seconds. |
-| `--min-free-ram-mb N` | RAM pre-flight threshold, default 512. Use 0 to disable. |
+| `--min-free-ram-mb N` | RAM pre-flight and live guard threshold, default 1024. Use 0 to disable the RAM floor. |
+| `--max-swap-percent N` | Abort when total swap usage reaches this percent, default 85. |
+| `--max-swap-growth-mb N` | Abort when swap grows by this many MiB since run start, default 256. |
 | `--offline` | Use the scripted mock model. |
 | `--fault-profile {baseline,degraded}` | Offline fault injection profile. |
 | `--no-streaming` | Disable Hugging Face streaming. |
 | `--fail-on-failure` | Exit 1 when any scenario fails. |
 | `--quiet` | Suppress per-task progress. |
+
+Live runs check memory before every scenario, between scenarios, and around every model
+call. If a guard trips, completed trajectories already written to the bounded SQLite
+store are flushed, and the partial report is saved to `--out` before the command exits
+with status code 3.
+
+### Aborted runs
+
+| Abort reason | Trigger |
+| --- | --- |
+| `LOW_AVAILABLE_RAM` | Available RAM is below `--min-free-ram-mb`, default 1024 MiB. |
+| `SWAP_PRESSURE_HIGH` | Total swap usage reaches `--max-swap-percent`, default 85.0%. |
+| `SWAP_GROWTH_EXCEEDED` | Swap grows by more than `--max-swap-growth-mb`, default 256 MiB, since the run started. |
+
+Guard precedence is deterministic: low available RAM first, then high total swap, then
+swap growth. A partial run report is still written with `aborted: true`,
+`abort_reason`, completed trajectories, and guard statistics. The process exits with
+status code 3, distinct from assertion failures (status 1 with `--fail-on-failure`) and
+normal completion (status 0).
+
+`diff` and `inspect` show the abort reason for any aborted report. Comparing against an
+aborted baseline or candidate reports `INCONCLUSIVE (aborted run)` rather than an
+improvement or regression.
 
 ### `diff`
 
@@ -145,7 +171,9 @@ toolpath-eval diff run_a.json run_b.json --out regression.md --fail-on-regressio
 
 The Markdown output compares pass rate, p95 latency, tokens per task, retries, and each
 failure mode. It also lists task-level regressions and fixes. `--fail-on-regression`
-returns exit code 1 when the verdict starts with `REGRESSION`.
+returns exit code 1 when the verdict starts with `REGRESSION`. If either report was
+aborted, the status lines include the abort reason and the verdict is
+`INCONCLUSIVE (aborted run)`.
 
 ### `inspect`
 
@@ -156,7 +184,9 @@ toolpath-eval inspect run.json --task cfg-disable-debug --json
 ```
 
 The human-readable view shows every turn, tool call, raw and parsed arguments, tool
-result, validation error, sandbox diff, state hash, and assertion outcome.
+result, validation error, sandbox diff, state hash, and assertion outcome. For an
+aborted run, it also prints the abort reason. With `--json`, the abort notice is written
+to `stderr` so `stdout` remains valid JSON for piping into other tools.
 
 ### `publish`
 
@@ -401,15 +431,23 @@ Unexpected runner errors are reported as `PREMATURE_STOP` with the original erro
 
 ## Memory safety
 
-The suite runner applies four guardrails:
+The suite runner applies five guardrails:
 
-1. `psutil.virtual_memory().available` is checked before a run. The default minimum is
-   512 MB. The CLI aborts with a clear error when free RAM is below the threshold.
-2. Hugging Face datasets are requested with `streaming=True` by default, so a split is
+1. `MemoryGuard` checks `psutil.virtual_memory().available`, total swap ratio, and swap
+   growth since run start. The defaults are 1024 MiB free RAM, 85% total swap, and
+   256 MiB of swap growth. Live runs check before every scenario, between scenarios,
+   and before and after every model call.
+2. `preflight` rejects a suite before it starts when free RAM is below the threshold.
+   The CLI exits with status 3 and saves partial results when the live guard trips.
+   Abort reasons are `LOW_AVAILABLE_RAM`, `SWAP_PRESSURE_HIGH`, and
+   `SWAP_GROWTH_EXCEEDED`. Reports store `aborted`, `abort_reason`, and guard stats.
+3. Hugging Face datasets are requested with `streaming=True` by default, so a split is
    not loaded into RAM.
-3. `BoundedTrajectoryStore` buffers at most `batch_size` trajectories, commits with
+4. `BoundedTrajectoryStore` buffers at most `batch_size` trajectories, commits with
    `executemany`, and calls `gc.collect()` after each flush. SQLite uses WAL mode.
-4. Each sandbox owns a temporary directory and closes its SQLite connections. The
+   Completed trajectories are flushed to SQLite before an aborted run returns, and the
+   partial report is written to `--out`.
+5. Each sandbox owns a temporary directory and closes its SQLite connections. The
    directory is removed when the sandbox exits.
 
 `tests/test_memory_leaks.py` runs 30 trajectories after a five-run warm-up and asserts:
@@ -419,7 +457,10 @@ The suite runner applies four guardrails:
 - all 35 trajectories persisted.
 - bounded batch flushing.
 
-The test uses the deterministic scripted backend, so it runs without a server.
+`tests/test_memory_guard.py` mocks `psutil` counters to assert every abort reason,
+per-turn stopping, clean between-scenario stopping, partial SQLite persistence, and CLI
+reporting through `run`, `diff`, and `inspect`. Both tests use the deterministic
+scripted backend, so they run without a server.
 
 ## Trajectory record
 
@@ -435,7 +476,8 @@ Each trajectory includes:
 - Pass/fail, failure mode, failure detail, and every assertion result.
 
 Run reports add pass rate, p50/p95/mean latency, tokens per task, failure counts,
-environment versions, and suite metadata.
+environment versions, suite metadata, and memory guard status (`aborted`,
+`abort_reason`, and guard stats).
 
 ## Verification
 
@@ -450,7 +492,7 @@ Observed in this build:
 
 - `ruff check`: all checks passed.
 - `pip check`: no broken requirements.
-- `pytest`: 37 passed in about 1.2 seconds on Python 3.12.13.
+- `pytest`: 46 passed in about 1.2 seconds on Python 3.12.13.
 - Offline benchmark: 30 trajectories in about 1.0 second, results saved to
   `benchmarks/results.json`.
 
@@ -490,6 +532,7 @@ toolpath-eval/
     ├── test_assertions.py
     ├── test_cli_diff.py
     ├── test_loaders.py
+    ├── test_memory_guard.py
     ├── test_memory_leaks.py
     └── test_sandbox.py
 ```

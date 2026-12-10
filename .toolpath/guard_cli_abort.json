@@ -1,0 +1,82 @@
+{
+  "run_id": "run-20261210T140826Z-585c90",
+  "suite_id": "core-ops",
+  "suite_name": "Core operations",
+  "model": "mock",
+  "base_url": "http://127.0.0.1:9/v1",
+  "profile": "live",
+  "started_at": "2026-12-10T14:08:26.480155+00:00",
+  "finished_at": "2026-12-10T14:08:26.480155+00:00",
+  "duration_s": 0.0,
+  "total": 0,
+  "passed": 0,
+  "failed": 0,
+  "pass_rate": 0.0,
+  "p50_latency_ms": 0.0,
+  "p95_latency_ms": 0.0,
+  "mean_latency_ms": 0.0,
+  "total_tokens": 0,
+  "prompt_tokens": 0,
+  "completion_tokens": 0,
+  "tokens_per_task": 0.0,
+  "usage_estimated": false,
+  "retries": 0,
+  "failures": {},
+  "trajectories": [],
+  "config": {
+    "mean_llm_latency_ms": 0.0,
+    "suite": "scenarios/core_ops.yaml",
+    "offline": false,
+    "fault_profile": "baseline",
+    "max_retries": 2,
+    "request_timeout_s": null,
+    "limit": 1,
+    "memory_guard": {
+      "min_available_mb": 0,
+      "max_swap_percent": 1.0,
+      "max_swap_growth_mb": 256.0
+    }
+  },
+  "environment": {
+    "python": "3.12.13",
+    "platform": "macOS-26.7.3-arm64-arm-64bit",
+    "packages": {
+      "pydantic": "2.14.4",
+      "openai": "3.66.0",
+      "datasets": "5.2.0",
+      "huggingface-hub": "2.6.0",
+      "psutil": "7.2.2",
+      "pyyaml": "6.0.4"
+    }
+  },
+  "aborted": true,
+  "abort_reason": "SWAP_PRESSURE_HIGH: swap usage 69.9% is at or above 1.0%",
+  "guard": {
+    "config": {
+      "enabled": true,
+      "min_available_mb": 0,
+      "max_swap_percent": 1.0,
+      "max_swap_growth_mb": 256.0
+    },
+    "baseline_available_mb": 5902.4,
+    "baseline_swap_used_mb": 2146.6,
+    "samples": 1,
+    "min_available_mb": 5902.4,
+    "max_swap_used_mb": 2146.6,
+    "max_swap_growth_mb": 0.0,
+    "last": {
+      "ok": false,
+      "reason": "SWAP_PRESSURE_HIGH",
+      "detail": "swap usage 69.9% is at or above 1.0%",
+      "available_mb": 5902.4,
+      "swap_total_mb": 3072.0,
+      "swap_used_mb": 2146.6,
+      "swap_percent": 69.9,
+      "swap_growth_mb": 0.0,
+      "min_available_mb": 0.0,
+      "max_swap_percent": 1.0,
+      "max_swap_growth_mb": 256.0
+    },
+    "abort_reason": "SWAP_PRESSURE_HIGH: swap usage 69.9% is at or above 1.0%"
+  }
+}

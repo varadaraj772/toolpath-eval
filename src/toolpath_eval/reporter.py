@@ -60,6 +60,9 @@ class RunReport(BaseModel):
     trajectories: list[Trajectory] = Field(default_factory=list)
     config: JSONDict = Field(default_factory=dict)
     environment: JSONDict = Field(default_factory=dict)
+    aborted: bool = False
+    abort_reason: str | None = None
+    guard: JSONDict | None = None
 
     @property
     def failure_count(self) -> int:
@@ -105,8 +108,11 @@ def summarize(
     config: JSONDict | None = None,
     started_at: datetime | None = None,
     finished_at: datetime | None = None,
+    aborted: bool = False,
+    abort_reason: str | None = None,
+    guard: JSONDict | None = None,
 ) -> RunReport:
-    if not trajectories:
+    if not trajectories and not aborted:
         raise ValueError("cannot summarize an empty trajectory list")
 
     total = len(trajectories)
@@ -129,7 +135,8 @@ def summarize(
         for trajectory in trajectories
         if trajectory.started_at
     ]
-    begin = started_at or (min(starts) if starts else datetime.now(timezone.utc))
+    now = datetime.now(timezone.utc)
+    begin = started_at or (min(starts) if starts else now)
     end = finished_at or max(
         (
             _parse_time(trajectory.started_at)
@@ -152,23 +159,28 @@ def summarize(
         total=total,
         passed=passed,
         failed=total - passed,
-        pass_rate=round(100.0 * passed / total, 2),
+        pass_rate=round(100.0 * passed / total, 2) if total else 0.0,
         p50_latency_ms=round(percentile(durations, 50), 2),
         p95_latency_ms=round(percentile(durations, 95), 2),
-        mean_latency_ms=round(sum(durations) / total, 2),
+        mean_latency_ms=round(sum(durations) / total, 2) if total else 0.0,
         total_tokens=usage_total,
         prompt_tokens=prompt_total,
         completion_tokens=completion_total,
-        tokens_per_task=round(usage_total / total, 2),
+        tokens_per_task=round(usage_total / total, 2) if total else 0.0,
         usage_estimated=any(trajectory.usage_estimated for trajectory in trajectories),
         retries=sum(trajectory.retry_count for trajectory in trajectories),
         failures=dict(sorted(failures.items())),
         trajectories=trajectories,
         config={
-            "mean_llm_latency_ms": round(sum(latencies) / total, 2),
+            "mean_llm_latency_ms": (
+                round(sum(latencies) / total, 2) if total else 0.0
+            ),
             **(config or {}),
         },
         environment=environment_snapshot(),
+        aborted=aborted,
+        abort_reason=abort_reason,
+        guard=guard,
     )
 
 
@@ -193,6 +205,8 @@ def _format_pct_delta(baseline: float, candidate: float) -> str:
 
 
 def verdict(baseline: RunReport, candidate: RunReport) -> str:
+    if baseline.aborted or candidate.aborted:
+        return "INCONCLUSIVE (aborted run)"
     pass_delta = candidate.pass_rate - baseline.pass_rate
     if pass_delta < 0:
         return "REGRESSION"
@@ -224,38 +238,52 @@ def markdown_diff(
         f"({candidate.passed}/{candidate.total} passed)",
         f"**Verdict:** {result}",
         "",
-        "| Metric | Baseline | Candidate | Delta |",
-        "| --- | ---: | ---: | ---: |",
-        (
-            f"| Pass rate | {baseline.pass_rate:.1f}% "
-            f"({baseline.passed}/{baseline.total}) | "
-            f"{candidate.pass_rate:.1f}% ({candidate.passed}/{candidate.total}) | "
-            f"{pass_delta:+.1f} pp |"
-        ),
-        (
-            f"| p95 latency | {baseline.p95_latency_ms:.1f} ms | "
-            f"{candidate.p95_latency_ms:.1f} ms | "
-            f"{_format_pct_delta(baseline.p95_latency_ms, candidate.p95_latency_ms)} |"
-        ),
-        (
-            f"| Tokens / task | {baseline.tokens_per_task:.0f} | "
-            f"{candidate.tokens_per_task:.0f} | "
-            f"{_format_pct_delta(baseline.tokens_per_task, candidate.tokens_per_task)} |"
-        ),
-        (
-            f"| Failures | {baseline.failure_count} | {candidate.failure_count} | "
-            f"{candidate.failure_count - baseline.failure_count:+d} |"
-        ),
-        (
-            f"| Retries | {baseline.retries} | {candidate.retries} | "
-            f"{candidate.retries - baseline.retries:+d} |"
-        ),
-        "",
-        "### Failure mode deltas",
-        "",
-        "| Failure mode | Baseline | Candidate | Delta |",
-        "| --- | ---: | ---: | ---: |",
     ]
+    if baseline.aborted:
+        lines.insert(
+            -1,
+            f"**Baseline status:** ABORTED - {baseline.abort_reason or 'memory guard'}",
+        )
+    if candidate.aborted:
+        lines.insert(
+            -1,
+            f"**Candidate status:** ABORTED - {candidate.abort_reason or 'memory guard'}",
+        )
+    lines.extend(
+        [
+            "| Metric | Baseline | Candidate | Delta |",
+            "| --- | ---: | ---: | ---: |",
+            (
+                f"| Pass rate | {baseline.pass_rate:.1f}% "
+                f"({baseline.passed}/{baseline.total}) | "
+                f"{candidate.pass_rate:.1f}% ({candidate.passed}/{candidate.total}) | "
+                f"{pass_delta:+.1f} pp |"
+            ),
+            (
+                f"| p95 latency | {baseline.p95_latency_ms:.1f} ms | "
+                f"{candidate.p95_latency_ms:.1f} ms | "
+                f"{_format_pct_delta(baseline.p95_latency_ms, candidate.p95_latency_ms)} |"
+            ),
+            (
+                f"| Tokens / task | {baseline.tokens_per_task:.0f} | "
+                f"{candidate.tokens_per_task:.0f} | "
+                f"{_format_pct_delta(baseline.tokens_per_task, candidate.tokens_per_task)} |"
+            ),
+            (
+                f"| Failures | {baseline.failure_count} | {candidate.failure_count} | "
+                f"{candidate.failure_count - baseline.failure_count:+d} |"
+            ),
+            (
+                f"| Retries | {baseline.retries} | {candidate.retries} | "
+                f"{candidate.retries - baseline.retries:+d} |"
+            ),
+            "",
+            "### Failure mode deltas",
+            "",
+            "| Failure mode | Baseline | Candidate | Delta |",
+            "| --- | ---: | ---: | ---: |",
+        ]
+    )
 
     modes: set[str] = set(baseline.failures) | set(candidate.failures)
     ordered = [mode.value for mode in FAILURE_MODE_ORDER if mode.value in modes]

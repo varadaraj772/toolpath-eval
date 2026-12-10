@@ -28,7 +28,12 @@ if str(ROOT / "src") not in sys.path:
 
 from toolpath_eval.loaders import Suite, load_suite  # noqa: E402
 from toolpath_eval.memory import (  # noqa: E402
+    DEFAULT_MAX_SWAP_GROWTH_MB,
+    DEFAULT_MAX_SWAP_PERCENT,
+    DEFAULT_MIN_FREE_RAM_MB,
     BoundedTrajectoryStore,
+    MemoryGuard,
+    MemoryGuardConfig,
     MemoryMonitor,
     RunSummary,
     available_ram_mb,
@@ -44,7 +49,11 @@ from toolpath_eval.reporter import (  # noqa: E402
     markdown_diff,
     summarize,
 )
-from toolpath_eval.runner import OpenAIBackend, run_suite  # noqa: E402
+from toolpath_eval.runner import (  # noqa: E402
+    OpenAIBackend,
+    run_suite,
+    run_suite_with_status,
+)
 
 SUITE_PATH = ROOT / "scenarios" / "core_ops.yaml"
 DEFAULT_OUT = ROOT / "benchmarks" / "results.json"
@@ -208,12 +217,20 @@ def run_live(args: argparse.Namespace) -> dict:
 
     started = time.perf_counter()
     backend = OpenAIBackend(args.base_url, api_key=args.api_key)
+    guard = MemoryGuard(
+        MemoryGuardConfig(
+            min_available_mb=args.min_free_ram_mb,
+            max_swap_percent=args.max_swap_percent,
+            max_swap_growth_mb=args.max_swap_growth_mb,
+        )
+    )
+    outcome = None
     with tempfile.TemporaryDirectory(prefix="toolpath-live-") as directory:
         store_path = Path(directory) / "trajectories.sqlite3"
         with BoundedTrajectoryStore(store_path, batch_size=8) as store:
             with MemoryMonitor() as monitor:
                 try:
-                    trajectories = run_suite(
+                    outcome = run_suite_with_status(
                         scenarios,
                         backend,
                         args.model,
@@ -221,6 +238,7 @@ def run_live(args: argparse.Namespace) -> dict:
                         store=store,
                         max_retries=args.max_retries,
                         max_request_timeout_s=args.request_timeout,
+                        memory_guard=guard,
                     )
                 finally:
                     backend.close()
@@ -228,8 +246,9 @@ def run_live(args: argparse.Namespace) -> dict:
             stored = store.count()
             flushes = store.flush_count
 
+    assert outcome is not None
     report = summarize(
-        trajectories,
+        outcome.trajectories,
         run_id="live-benchmark",
         suite_id=suite.suite_id,
         suite_name=suite.name,
@@ -237,7 +256,12 @@ def run_live(args: argparse.Namespace) -> dict:
         base_url=args.base_url,
         profile="live",
         config={"mode": "live", "limit": args.limit},
+        aborted=outcome.aborted,
+        abort_reason=outcome.abort_reason,
+        guard=outcome.guard.model_dump(mode="json") if outcome.guard else None,
     )
+    if outcome.aborted:
+        print(f"ABORTED: {outcome.abort_reason}")
     print(
         f"live: {report.passed}/{report.total} passed, "
         f"p95 {report.p95_latency_ms:.1f} ms, "
@@ -247,6 +271,8 @@ def run_live(args: argparse.Namespace) -> dict:
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "mode": "live",
         "runtime_s": round(time.perf_counter() - started, 3),
+        "aborted": outcome.aborted,
+        "abort_reason": outcome.abort_reason,
         "suite": {
             "id": suite.suite_id,
             "name": suite.name,
@@ -260,6 +286,7 @@ def run_live(args: argparse.Namespace) -> dict:
         "runs": {"live": report.model_dump(mode="json")},
         "diff_markdown": None,
         "memory": memory_growth.model_dump(mode="json"),
+        "guard": outcome.guard.model_dump(mode="json") if outcome.guard else None,
         "store": {
             "trajectories": stored,
             "flush_count": flushes,
@@ -290,7 +317,13 @@ def build_parser() -> argparse.ArgumentParser:
         default=0.6,
         help="Server delay for the offline timeout fault.",
     )
-    parser.add_argument("--min-free-ram-mb", type=int, default=512)
+    parser.add_argument("--min-free-ram-mb", type=int, default=DEFAULT_MIN_FREE_RAM_MB)
+    parser.add_argument(
+        "--max-swap-percent", type=float, default=DEFAULT_MAX_SWAP_PERCENT
+    )
+    parser.add_argument(
+        "--max-swap-growth-mb", type=float, default=DEFAULT_MAX_SWAP_GROWTH_MB
+    )
     parser.add_argument("--no-degraded", action="store_true")
     parser.add_argument("--out", type=Path, default=DEFAULT_OUT)
     return parser

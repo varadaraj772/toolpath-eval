@@ -1,9 +1,11 @@
-"""RAM pre-flight checks and bounded trajectory storage.
+"""RAM pre-flight checks, live-run memory guards, and bounded trajectory storage.
 
-Evaluation suites can be large. This module provides the two guardrails the CLI and
+Evaluation suites can be large. This module provides the guardrails the CLI and
 benchmark runner rely on:
 
 * ``preflight`` refuses to start when free system RAM is below a threshold.
+* ``MemoryGuard`` repeatedly checks available RAM, total swap ratio, and swap growth
+  so live runs can abort cleanly between turns.
 * ``BoundedTrajectoryStore`` writes trajectories to SQLite in bounded batches and runs
   ``gc.collect()`` after each flush, so a long streaming run does not accumulate
   Python objects or open handles.
@@ -18,15 +20,19 @@ import sqlite3
 import tracemalloc
 from collections.abc import Iterator
 from datetime import datetime, timezone
+from enum import Enum
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import psutil
 from pydantic import BaseModel, ConfigDict, Field
 
-from .runner import Trajectory
+if TYPE_CHECKING:
+    from .runner import Trajectory
 
-DEFAULT_MIN_FREE_RAM_MB = 512
+DEFAULT_MIN_FREE_RAM_MB = 1024
+DEFAULT_MAX_SWAP_PERCENT = 85.0
+DEFAULT_MAX_SWAP_GROWTH_MB = 256.0
 
 
 class InsufficientMemoryError(RuntimeError):
@@ -41,6 +47,171 @@ class MemoryStatus(BaseModel):
     used_percent: float
     threshold_mb: float
     ok: bool
+
+
+class MemoryGuardReason(str, Enum):
+    LOW_AVAILABLE_RAM = "LOW_AVAILABLE_RAM"
+    SWAP_PRESSURE_HIGH = "SWAP_PRESSURE_HIGH"
+    SWAP_GROWTH_EXCEEDED = "SWAP_GROWTH_EXCEEDED"
+
+
+class MemoryGuardConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = True
+    min_available_mb: int = Field(default=DEFAULT_MIN_FREE_RAM_MB, ge=0)
+    max_swap_percent: float = Field(default=DEFAULT_MAX_SWAP_PERCENT, ge=0, le=100)
+    max_swap_growth_mb: float = Field(default=DEFAULT_MAX_SWAP_GROWTH_MB, ge=0)
+
+
+class MemoryGuardStatus(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    ok: bool
+    reason: MemoryGuardReason | None = None
+    detail: str = ""
+    available_mb: float
+    swap_total_mb: float
+    swap_used_mb: float
+    swap_percent: float
+    swap_growth_mb: float
+    min_available_mb: float
+    max_swap_percent: float
+    max_swap_growth_mb: float
+
+    def abort_message(self) -> str:
+        if self.ok:
+            return ""
+        reason = self.reason.value if self.reason else "MEMORY_GUARD"
+        return f"{reason}: {self.detail}"
+
+
+class MemoryGuardStats(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    config: MemoryGuardConfig
+    baseline_available_mb: float
+    baseline_swap_used_mb: float
+    samples: int = 0
+    min_available_mb: float
+    max_swap_used_mb: float
+    max_swap_growth_mb: float
+    last: MemoryGuardStatus | None = None
+    abort_reason: str | None = None
+
+
+class MemoryGuardError(RuntimeError):
+    """Raised when the live-run memory guard trips."""
+
+    def __init__(self, status: MemoryGuardStatus) -> None:
+        self.status = status
+        super().__init__(status.abort_message())
+
+
+class MemoryGuard:
+    """Evaluate RAM and swap thresholds before and during a run.
+
+    Reason precedence is deterministic: low available RAM first, then high total swap
+    ratio, then swap growth since the guard baseline. The guard only reads system
+    counters; callers decide whether to abort.
+    """
+
+    def __init__(
+        self,
+        config: MemoryGuardConfig | None = None,
+        *,
+        baseline_swap_used_mb: float | None = None,
+    ) -> None:
+        self.config = config or MemoryGuardConfig()
+        virtual = psutil.virtual_memory()
+        swap = psutil.swap_memory()
+        self._baseline_available_mb = virtual.available / (1024 * 1024)
+        self._baseline_swap_used_mb = (
+            baseline_swap_used_mb
+            if baseline_swap_used_mb is not None
+            else swap.used / (1024 * 1024)
+        )
+        self._samples = 0
+        self._min_available_mb = self._baseline_available_mb
+        self._max_swap_used_mb = self._baseline_swap_used_mb
+        self._max_swap_growth_mb = 0.0
+        self._last: MemoryGuardStatus | None = None
+        self._abort_reason: str | None = None
+
+    def evaluate(self) -> MemoryGuardStatus:
+        virtual = psutil.virtual_memory()
+        swap = psutil.swap_memory()
+        available_mb = virtual.available / (1024 * 1024)
+        swap_total_mb = swap.total / (1024 * 1024)
+        swap_used_mb = swap.used / (1024 * 1024)
+        swap_percent = float(swap.percent)
+        swap_growth_mb = swap_used_mb - self._baseline_swap_used_mb
+
+        self._samples += 1
+        self._min_available_mb = min(self._min_available_mb, available_mb)
+        self._max_swap_used_mb = max(self._max_swap_used_mb, swap_used_mb)
+        self._max_swap_growth_mb = max(self._max_swap_growth_mb, swap_growth_mb)
+
+        reason: MemoryGuardReason | None = None
+        detail = "within memory guard limits"
+        if self.config.enabled:
+            if available_mb < self.config.min_available_mb:
+                reason = MemoryGuardReason.LOW_AVAILABLE_RAM
+                detail = (
+                    f"available RAM {available_mb:.1f} MiB is below "
+                    f"{self.config.min_available_mb} MiB"
+                )
+            elif swap_percent >= self.config.max_swap_percent:
+                reason = MemoryGuardReason.SWAP_PRESSURE_HIGH
+                detail = (
+                    f"swap usage {swap_percent:.1f}% is at or above "
+                    f"{self.config.max_swap_percent:.1f}%"
+                )
+            elif swap_growth_mb > self.config.max_swap_growth_mb:
+                reason = MemoryGuardReason.SWAP_GROWTH_EXCEEDED
+                detail = (
+                    f"swap grew {swap_growth_mb:.1f} MiB since run start, above "
+                    f"{self.config.max_swap_growth_mb:.1f} MiB"
+                )
+        else:
+            detail = "memory guard disabled"
+
+        status = MemoryGuardStatus(
+            ok=reason is None,
+            reason=reason,
+            detail=detail,
+            available_mb=round(available_mb, 1),
+            swap_total_mb=round(swap_total_mb, 1),
+            swap_used_mb=round(swap_used_mb, 1),
+            swap_percent=round(swap_percent, 1),
+            swap_growth_mb=round(swap_growth_mb, 1),
+            min_available_mb=float(self.config.min_available_mb),
+            max_swap_percent=float(self.config.max_swap_percent),
+            max_swap_growth_mb=float(self.config.max_swap_growth_mb),
+        )
+        self._last = status
+        if not status.ok and self._abort_reason is None:
+            self._abort_reason = status.abort_message()
+        return status
+
+    def check(self) -> MemoryGuardStatus:
+        status = self.evaluate()
+        if not status.ok:
+            raise MemoryGuardError(status)
+        return status
+
+    def stats(self) -> MemoryGuardStats:
+        return MemoryGuardStats(
+            config=self.config,
+            baseline_available_mb=round(self._baseline_available_mb, 1),
+            baseline_swap_used_mb=round(self._baseline_swap_used_mb, 1),
+            samples=self._samples,
+            min_available_mb=round(self._min_available_mb, 1),
+            max_swap_used_mb=round(self._max_swap_used_mb, 1),
+            max_swap_growth_mb=round(self._max_swap_growth_mb, 1),
+            last=self._last,
+            abort_reason=self._abort_reason,
+        )
 
 
 def available_ram_mb() -> float:
@@ -196,6 +367,8 @@ class BoundedTrajectoryStore:
         return int(cursor.fetchone()[0])
 
     def iter_trajectories(self, run_id: str) -> Iterator[Trajectory]:
+        from .runner import Trajectory
+
         self.flush()
         cursor = self._connection.execute(
             "SELECT payload_json FROM trajectories WHERE run_id = ? ORDER BY task_id",
@@ -277,10 +450,18 @@ class MemoryMonitor:
 
 
 __all__ = [
+    "DEFAULT_MAX_SWAP_GROWTH_MB",
+    "DEFAULT_MAX_SWAP_PERCENT",
     "DEFAULT_MIN_FREE_RAM_MB",
     "BoundedTrajectoryStore",
     "InsufficientMemoryError",
     "MemoryGrowth",
+    "MemoryGuard",
+    "MemoryGuardConfig",
+    "MemoryGuardError",
+    "MemoryGuardReason",
+    "MemoryGuardStats",
+    "MemoryGuardStatus",
     "MemoryMonitor",
     "MemoryStatus",
     "RunSummary",

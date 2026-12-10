@@ -22,18 +22,29 @@ from .assertions import (
     evaluate,
 )
 from .loaders import Scenario, Suite, load_suite
-from .runner import Trajectory, TrajectoryRunner
+from .memory import (
+    MemoryGuard,
+    MemoryGuardConfig,
+    MemoryGuardError,
+    MemoryGuardReason,
+)
+from .runner import SuiteRunStatus, Trajectory, TrajectoryRunner, run_suite_with_status
 from .sandbox import Sandbox, SandboxConfig, SandboxState, ToolSpec
 
 __all__ = [
     "AssertionResult",
     "EvaluationResult",
     "FailureMode",
+    "MemoryGuard",
+    "MemoryGuardConfig",
+    "MemoryGuardError",
+    "MemoryGuardReason",
     "Sandbox",
     "SandboxConfig",
     "SandboxState",
     "Scenario",
     "Suite",
+    "SuiteRunStatus",
     "ToolSpec",
     "Trajectory",
     "TrajectoryRunner",
@@ -46,4 +57,5 @@ __all__ = [
     "assert_tool_called",
     "evaluate",
     "load_suite",
+    "run_suite_with_status",
 ]

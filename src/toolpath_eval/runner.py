@@ -28,6 +28,13 @@ from openai import (
 from pydantic import BaseModel, ConfigDict, Field
 
 from .loaders import Scenario
+from .memory import (
+    MemoryGuard,
+    MemoryGuardConfig,
+    MemoryGuardError,
+    MemoryGuardStats,
+    preflight,
+)
 from .sandbox import Sandbox, SandboxDiff, ToolSpec
 
 JSONDict = dict[str, Any]
@@ -111,6 +118,8 @@ def estimate_message_tokens(messages: list[JSONDict]) -> int:
 
 class OpenAIBackend:
     """Backend for Ollama, MLX, llama.cpp, vLLM, or any OpenAI-compatible server."""
+
+    profile = "live"
 
     def __init__(
         self,
@@ -302,6 +311,21 @@ class Trajectory(BaseModel):
         return self.usage.total_tokens
 
 
+class SuiteRunStatus(BaseModel):
+    """Partial or complete suite outcome, including a memory-guard abort."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    trajectories: list[Trajectory] = Field(default_factory=list)
+    aborted: bool = False
+    abort_reason: str | None = None
+    guard: MemoryGuardStats | None = None
+
+    @property
+    def completed(self) -> int:
+        return len(self.trajectories)
+
+
 # ---------------------------------------------------------------------------
 # Runner
 # ---------------------------------------------------------------------------
@@ -316,12 +340,18 @@ class TrajectoryRunner:
         max_retries: int = 2,
         retry_backoff_s: float = 0.2,
         max_request_timeout_s: float | None = None,
+        memory_guard: MemoryGuard | None = None,
     ) -> None:
         self.backend = backend
         self.model = model
         self.max_retries = max_retries
         self.retry_backoff_s = retry_backoff_s
         self.max_request_timeout_s = max_request_timeout_s
+        self.memory_guard = memory_guard
+
+    def _guard(self) -> None:
+        if self.memory_guard is not None:
+            self.memory_guard.check()
 
     # -- public API --------------------------------------------------------
 
@@ -361,6 +391,8 @@ class TrajectoryRunner:
                     response, attempts = self._complete(
                         messages, scenario.tools, request_timeout
                     )
+                except MemoryGuardError:
+                    raise
                 except LLMTimeoutError as exc:
                     retry_count += self._last_retry_count
                     timed_out = True
@@ -489,12 +521,13 @@ class TrajectoryRunner:
         attempt = 0
         self._last_retry_count = 0
         while True:
+            self._guard()
             try:
                 response = self.backend.complete(
                     messages, tools, model=self.model, timeout=request_timeout
                 )
-                self._last_retry_count = attempt
-                return response, attempt
+            except MemoryGuardError:
+                raise
             except Exception as exc:
                 self._last_retry_count = attempt
                 if attempt >= self.max_retries or not _is_retryable(exc):
@@ -506,6 +539,10 @@ class TrajectoryRunner:
                 attempt += 1
                 delay = self.retry_backoff_s * (2 ** (attempt - 1))
                 time.sleep(delay)
+                continue
+            self._guard()
+            self._last_retry_count = attempt
+            return response, attempt
 
 
 def _is_retryable(exc: Exception) -> bool:
@@ -521,7 +558,7 @@ def _is_retryable(exc: Exception) -> bool:
 # ---------------------------------------------------------------------------
 
 
-def run_suite(
+def run_suite_with_status(
     scenarios: list[Scenario],
     backend: ChatBackend,
     model: str,
@@ -532,8 +569,16 @@ def run_suite(
     max_request_timeout_s: float | None = None,
     min_free_ram_mb: int | None = None,
     progress: Callable[[Scenario, Trajectory], None] | None = None,
-) -> list[Trajectory]:
-    """Execute scenarios, evaluate them, and optionally persist incrementally.
+    memory_guard: MemoryGuard | None = None,
+    guard_config: MemoryGuardConfig | None = None,
+    auto_guard_live: bool = True,
+) -> SuiteRunStatus:
+    """Execute scenarios and return trajectories plus a clean abort status.
+
+    A guard is created automatically for live backends (``profile == "live"``) unless
+    one is supplied. The guard is checked before every scenario, between scenarios, and
+    before and after every model call by ``TrajectoryRunner``. On an abort, completed
+    trajectories are already in the store and the store is flushed before returning.
 
     Evaluation imports are local to avoid a runner/assertions import cycle.
     """
@@ -541,18 +586,34 @@ def run_suite(
     from .assertions import evaluate
 
     if min_free_ram_mb is not None:
-        from .memory import preflight
-
         preflight(min_free_ram_mb)
+
+    guard = memory_guard
+    if (
+        guard is None
+        and auto_guard_live
+        and getattr(backend, "profile", "live") == "live"
+    ):
+        guard = MemoryGuard(guard_config)
 
     runner = TrajectoryRunner(
         backend,
         model,
         max_retries=max_retries,
         max_request_timeout_s=max_request_timeout_s,
+        memory_guard=guard,
     )
     trajectories: list[Trajectory] = []
-    for scenario in scenarios:
+    aborted = False
+    abort_reason: str | None = None
+
+    for index, scenario in enumerate(scenarios):
+        if guard is not None:
+            status = guard.evaluate()
+            if not status.ok:
+                aborted = True
+                abort_reason = status.abort_message()
+                break
         try:
             with Sandbox(scenario.sandbox, scenario.tools) as sandbox:
                 trajectory = runner.run(scenario, sandbox, run_id)
@@ -565,6 +626,10 @@ def run_suite(
                 trajectory.assertions = [
                     result.model_dump(mode="json") for result in evaluation.assertions
                 ]
+        except MemoryGuardError as exc:
+            aborted = True
+            abort_reason = str(exc)
+            break
         except Exception as exc:  # pragma: no cover - defensive boundary
             trajectory = Trajectory(
                 task_id=scenario.id,
@@ -584,9 +649,54 @@ def run_suite(
         trajectories.append(trajectory)
         if progress is not None:
             progress(scenario, trajectory)
+        if guard is not None and index + 1 < len(scenarios):
+            status = guard.evaluate()
+            if not status.ok:
+                aborted = True
+                abort_reason = status.abort_message()
+                break
+
     if store is not None:
         store.flush()
-    return trajectories
+    return SuiteRunStatus(
+        trajectories=trajectories,
+        aborted=aborted,
+        abort_reason=abort_reason,
+        guard=guard.stats() if guard is not None else None,
+    )
+
+
+def run_suite(
+    scenarios: list[Scenario],
+    backend: ChatBackend,
+    model: str,
+    run_id: str,
+    *,
+    store: Any = None,
+    max_retries: int = 2,
+    max_request_timeout_s: float | None = None,
+    min_free_ram_mb: int | None = None,
+    progress: Callable[[Scenario, Trajectory], None] | None = None,
+    memory_guard: MemoryGuard | None = None,
+    guard_config: MemoryGuardConfig | None = None,
+    auto_guard_live: bool = True,
+) -> list[Trajectory]:
+    """Backward-compatible list-returning wrapper around run_suite_with_status."""
+
+    return run_suite_with_status(
+        scenarios,
+        backend,
+        model,
+        run_id,
+        store=store,
+        max_retries=max_retries,
+        max_request_timeout_s=max_request_timeout_s,
+        min_free_ram_mb=min_free_ram_mb,
+        progress=progress,
+        memory_guard=memory_guard,
+        guard_config=guard_config,
+        auto_guard_live=auto_guard_live,
+    ).trajectories
 
 
 __all__ = [
@@ -596,6 +706,7 @@ __all__ = [
     "OpenAIBackend",
     "RawToolCall",
     "RunnerError",
+    "SuiteRunStatus",
     "ToolCallRecord",
     "Trajectory",
     "TrajectoryRunner",
@@ -604,4 +715,5 @@ __all__ = [
     "estimate_message_tokens",
     "estimate_tokens",
     "run_suite",
+    "run_suite_with_status",
 ]

@@ -14,8 +14,13 @@ from . import __version__
 from .assertions import FAILURE_MODE_ORDER
 from .loaders import LoaderError, Suite, load_dataset_suite, load_suite
 from .memory import (
+    DEFAULT_MAX_SWAP_GROWTH_MB,
+    DEFAULT_MAX_SWAP_PERCENT,
+    DEFAULT_MIN_FREE_RAM_MB,
     BoundedTrajectoryStore,
     InsufficientMemoryError,
+    MemoryGuard,
+    MemoryGuardConfig,
     RunSummary,
     preflight,
 )
@@ -28,9 +33,10 @@ from .reporter import (
     summarize,
     verdict,
 )
-from .runner import OpenAIBackend, run_suite
+from .runner import OpenAIBackend, run_suite_with_status
 
 DEFAULT_SUITE = "scenarios/core_ops.yaml"
+EXIT_ABORTED = 3
 
 
 class CLIError(RuntimeError):
@@ -71,8 +77,20 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument(
         "--min-free-ram-mb",
         type=int,
-        default=512,
+        default=DEFAULT_MIN_FREE_RAM_MB,
         help="Abort when available RAM is below this threshold (0 disables).",
+    )
+    run.add_argument(
+        "--max-swap-percent",
+        type=float,
+        default=DEFAULT_MAX_SWAP_PERCENT,
+        help="Abort when total swap usage reaches this percent (default: 85).",
+    )
+    run.add_argument(
+        "--max-swap-growth-mb",
+        type=float,
+        default=DEFAULT_MAX_SWAP_GROWTH_MB,
+        help="Abort when swap grows by this many MiB since run start (default: 256).",
     )
     run.add_argument("--offline", action="store_true", help="Use the scripted mock model.")
     run.add_argument(
@@ -200,6 +218,15 @@ def cmd_run(args: argparse.Namespace) -> int:
             raise CLIError("--fault-profile is only valid with --offline")
 
     run_id = args.run_id or _default_run_id()
+    memory_guard = None
+    if not args.offline:
+        memory_guard = MemoryGuard(
+            MemoryGuardConfig(
+                min_available_mb=max(0, args.min_free_ram_mb),
+                max_swap_percent=args.max_swap_percent,
+                max_swap_growth_mb=args.max_swap_growth_mb,
+            )
+        )
     store = None
     if args.store is not None:
         store = BoundedTrajectoryStore(args.store, batch_size=args.batch_size)
@@ -227,7 +254,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         )
 
     try:
-        trajectories = run_suite(
+        outcome = run_suite_with_status(
             suite.scenarios,
             backend,
             model,
@@ -236,6 +263,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             max_retries=max_retries,
             max_request_timeout_s=request_timeout,
             progress=progress,
+            memory_guard=memory_guard,
         )
     finally:
         if store is not None:
@@ -245,7 +273,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             close_backend()
 
     report = summarize(
-        trajectories,
+        outcome.trajectories,
         run_id=run_id,
         suite_id=suite.suite_id,
         suite_name=suite.name,
@@ -259,12 +287,23 @@ def cmd_run(args: argparse.Namespace) -> int:
             "max_retries": max_retries,
             "request_timeout_s": request_timeout,
             "limit": args.limit,
+            "memory_guard": {
+                "min_available_mb": args.min_free_ram_mb,
+                "max_swap_percent": args.max_swap_percent,
+                "max_swap_growth_mb": args.max_swap_growth_mb,
+            },
         },
+        aborted=outcome.aborted,
+        abort_reason=outcome.abort_reason,
+        guard=outcome.guard.model_dump(mode="json") if outcome.guard else None,
     )
     destination = save_report(report, args.out)
 
     print(f"run: {report.run_id}")
     print(f"suite: {report.suite_id} ({report.total} scenarios)")
+    if report.aborted:
+        print(f"aborted: yes ({outcome.completed}/{total} scenarios completed)")
+        print(f"abort reason: {report.abort_reason}")
     print(f"pass rate: {report.pass_rate:.1f}% ({report.passed}/{report.total})")
     print(f"p95 latency: {report.p95_latency_ms:.1f} ms")
     print(f"tokens/task: {report.tokens_per_task:.0f}")
@@ -276,6 +315,8 @@ def cmd_run(args: argparse.Namespace) -> int:
                 print(f"  {mode.value}: {count}")
     print(f"report: {destination}")
 
+    if report.aborted:
+        return EXIT_ABORTED
     if args.fail_on_failure and report.failed:
         return 1
     return 0
@@ -289,6 +330,16 @@ def cmd_run(args: argparse.Namespace) -> int:
 def cmd_diff(args: argparse.Namespace) -> int:
     baseline = load_report(args.baseline)
     candidate = load_report(args.candidate)
+    if baseline.aborted:
+        print(
+            f"baseline run aborted: {baseline.abort_reason or 'memory guard'}",
+            file=sys.stderr,
+        )
+    if candidate.aborted:
+        print(
+            f"candidate run aborted: {candidate.abort_reason or 'memory guard'}",
+            file=sys.stderr,
+        )
     markdown = markdown_diff(baseline, candidate)
     if args.out is not None:
         args.out.parent.mkdir(parents=True, exist_ok=True)
@@ -304,7 +355,10 @@ def cmd_diff(args: argparse.Namespace) -> int:
 def cmd_inspect(args: argparse.Namespace) -> int:
     report = load_report(args.run)
     if args.task is None:
-        print(f"run: {report.run_id} ({report.total} scenarios)")
+        run_status = (
+            f" (ABORTED: {report.abort_reason})" if report.aborted else ""
+        )
+        print(f"run: {report.run_id} ({report.total} scenarios){run_status}")
         for trajectory in report.trajectories:
             status = "PASS" if trajectory.passed else trajectory.failure_mode
             print(
@@ -318,6 +372,11 @@ def cmd_inspect(args: argparse.Namespace) -> int:
     if trajectory is None:
         known = ", ".join(item.task_id for item in report.trajectories[:8])
         raise CLIError(f"task not found: {args.task}. Known tasks include: {known}")
+    if report.aborted:
+        print(
+            f"Run status: ABORTED - {report.abort_reason or 'memory guard'}",
+            file=sys.stderr if args.json else sys.stdout,
+        )
     if args.json:
         print(trajectory.model_dump_json(indent=2))
     else:

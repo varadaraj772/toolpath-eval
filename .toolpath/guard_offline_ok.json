@@ -1,0 +1,233 @@
+{
+  "run_id": "run-20261210T140826Z-3c2321",
+  "suite_id": "core-ops",
+  "suite_name": "Core operations",
+  "model": "scripted-mock",
+  "base_url": "offline",
+  "profile": "offline-baseline",
+  "started_at": "2026-12-10T14:08:26.456645+00:00",
+  "finished_at": "2026-12-10T14:08:26.456958+00:00",
+  "duration_s": 0.0,
+  "total": 1,
+  "passed": 1,
+  "failed": 0,
+  "pass_rate": 100.0,
+  "p50_latency_ms": 0.31,
+  "p95_latency_ms": 0.31,
+  "mean_latency_ms": 0.31,
+  "total_tokens": 430,
+  "prompt_tokens": 390,
+  "completion_tokens": 40,
+  "tokens_per_task": 430.0,
+  "usage_estimated": true,
+  "retries": 0,
+  "failures": {},
+  "trajectories": [
+    {
+      "task_id": "cfg-disable-debug",
+      "task_name": "Disable debug mode in app config",
+      "run_id": "run-20261210T140826Z-3c2321",
+      "model": "scripted-mock",
+      "base_url": "offline",
+      "profile": "offline-baseline",
+      "started_at": "2026-12-10T14:08:26.456645+00:00",
+      "duration_ms": 0.31329100602306426,
+      "turns": [
+        {
+          "index": 0,
+          "user": "In app/config.py, disable debug mode and set the port to 8080. Do not change anything else.",
+          "assistant_content": "Updated app/config.py. Debug is disabled and the port is 8080.",
+          "tool_calls": 2,
+          "usage": {
+            "prompt_tokens": 390,
+            "completion_tokens": 40,
+            "total_tokens": 430
+          },
+          "latency_ms": 0.304749992210418
+        }
+      ],
+      "tool_calls": [
+        {
+          "turn": 0,
+          "step": 0,
+          "id": "call_0",
+          "name": "read_file",
+          "raw_arguments": "{\"path\": \"app/config.py\"}",
+          "arguments": {
+            "path": "app/config.py"
+          },
+          "parse_error": null,
+          "schema_error": null,
+          "result": "{\"content\": \"DEBUG = True\\nPORT = 8000\\n\", \"path\": \"app/config.py\"}",
+          "is_error": false,
+          "latency_ms": 0.1980419910978526
+        },
+        {
+          "turn": 0,
+          "step": 1,
+          "id": "call_1",
+          "name": "write_file",
+          "raw_arguments": "{\"content\": \"DEBUG = False\\nPORT = 8080\\n\", \"path\": \"app/config.py\"}",
+          "arguments": {
+            "content": "DEBUG = False\nPORT = 8080\n",
+            "path": "app/config.py"
+          },
+          "parse_error": null,
+          "schema_error": null,
+          "result": "{\"bytes\": 26, \"path\": \"app/config.py\"}",
+          "is_error": false,
+          "latency_ms": 0.01812499249354005
+        }
+      ],
+      "messages": [
+        {
+          "role": "system",
+          "content": "You are a careful tool-using operations agent. Work only through the provided tools.\nRead before writing, verify your work, and keep changes limited to what was asked.\n"
+        },
+        {
+          "role": "user",
+          "content": "In app/config.py, disable debug mode and set the port to 8080. Do not change anything else."
+        },
+        {
+          "role": "assistant",
+          "content": null,
+          "tool_calls": [
+            {
+              "id": "call_0",
+              "type": "function",
+              "function": {
+                "name": "read_file",
+                "arguments": "{\"path\": \"app/config.py\"}"
+              }
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "tool_call_id": "call_0",
+          "name": "read_file",
+          "content": "{\"content\": \"DEBUG = True\\nPORT = 8000\\n\", \"path\": \"app/config.py\"}"
+        },
+        {
+          "role": "assistant",
+          "content": null,
+          "tool_calls": [
+            {
+              "id": "call_1",
+              "type": "function",
+              "function": {
+                "name": "write_file",
+                "arguments": "{\"content\": \"DEBUG = False\\nPORT = 8080\\n\", \"path\": \"app/config.py\"}"
+              }
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "tool_call_id": "call_1",
+          "name": "write_file",
+          "content": "{\"bytes\": 26, \"path\": \"app/config.py\"}"
+        },
+        {
+          "role": "assistant",
+          "content": "Updated app/config.py. Debug is disabled and the port is 8080."
+        }
+      ],
+      "usage": {
+        "prompt_tokens": 390,
+        "completion_tokens": 40,
+        "total_tokens": 430
+      },
+      "usage_estimated": true,
+      "retry_count": 0,
+      "llm_latency_ms": 0.0,
+      "tokens_per_sec": 0.0,
+      "final_content": "Updated app/config.py. Debug is disabled and the port is 8080.",
+      "initial_state_hash": "906c7483b6a8b826805f3a5b31d92aba3e1c8a2bde2f9ca355e7f312f41fae8e",
+      "final_state_hash": "27d4ff883d8db86882e1431de37a123c1d6d3ce949486709e0cfa7d180248080",
+      "expected_state_hash": null,
+      "sandbox_diff": {
+        "files_added": {},
+        "files_changed": {
+          "app/config.py": "DEBUG = False\nPORT = 8080\n"
+        },
+        "files_removed": [],
+        "sqlite_changed": [],
+        "http_requests": 0
+      },
+      "stop_reason": "completed",
+      "timed_out": false,
+      "error": null,
+      "passed": true,
+      "failure_mode": null,
+      "failure_detail": null,
+      "assertions": [
+        {
+          "name": "execution_completed",
+          "passed": true,
+          "detail": "completed",
+          "failure_mode": null
+        },
+        {
+          "name": "no_loop",
+          "passed": true,
+          "detail": "no repeated cycle over 2 tool call(s)",
+          "failure_mode": null
+        },
+        {
+          "name": "tool_called",
+          "passed": true,
+          "detail": "read_file called 1 time(s)",
+          "failure_mode": null
+        },
+        {
+          "name": "tool_called",
+          "passed": true,
+          "detail": "write_file called 1 time(s)",
+          "failure_mode": null
+        },
+        {
+          "name": "call_order",
+          "passed": true,
+          "detail": "observed expected order ['read_file', 'write_file']",
+          "failure_mode": null
+        },
+        {
+          "name": "state_matches",
+          "passed": true,
+          "detail": "sandbox files, SQLite, and HTTP expectations matched",
+          "failure_mode": null
+        }
+      ]
+    }
+  ],
+  "config": {
+    "mean_llm_latency_ms": 0.0,
+    "suite": "scenarios/core_ops.yaml",
+    "offline": true,
+    "fault_profile": "baseline",
+    "max_retries": 0,
+    "request_timeout_s": null,
+    "limit": 1,
+    "memory_guard": {
+      "min_available_mb": 0,
+      "max_swap_percent": 85.0,
+      "max_swap_growth_mb": 256.0
+    }
+  },
+  "environment": {
+    "python": "3.12.13",
+    "platform": "macOS-26.7.3-arm64-arm-64bit",
+    "packages": {
+      "pydantic": "2.14.4",
+      "openai": "3.66.0",
+      "datasets": "5.2.0",
+      "huggingface-hub": "2.6.0",
+      "psutil": "7.2.2",
+      "pyyaml": "6.0.4"
+    }
+  },
+  "aborted": false,
+  "abort_reason": null,
+  "guard": null
+}
