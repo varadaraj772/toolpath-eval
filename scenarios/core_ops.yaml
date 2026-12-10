@@ -1,0 +1,625 @@
+suite_id: core-ops
+name: Core operations
+description: >-
+  Fifteen offline, deterministic coding and operations scenarios. They exercise file
+  editing, SQLite migrations and queries, mocked HTTP triage, multi-tool recovery, and
+  multi-turn repair loops. Every scenario runs with zero downloads and no paid keys.
+system: |
+  You are a careful tool-using operations agent. Work only through the provided tools.
+  Read before writing, verify your work, and keep changes limited to what was asked.
+default_tools:
+  - list_files
+  - read_file
+  - write_file
+  - delete_file
+  - move_file
+  - sqlite_query
+  - sqlite_execute
+  - http_request
+scenarios:
+  - id: cfg-disable-debug
+    name: Disable debug mode in app config
+    tags: [files, coding]
+    tools: [read_file, write_file]
+    prompt: >-
+      In app/config.py, disable debug mode and set the port to 8080. Do not change
+      anything else.
+    sandbox:
+      files:
+        app/config.py: |
+          DEBUG = True
+          PORT = 8000
+    mock_turns:
+      - - tool: read_file
+          args:
+            path: app/config.py
+        - tool: write_file
+          args:
+            path: app/config.py
+            content: |
+              DEBUG = False
+              PORT = 8080
+        - content: Updated app/config.py. Debug is disabled and the port is 8080.
+    expect:
+      tools_called: [read_file, write_file]
+      call_order: [read_file, write_file]
+      state:
+        files:
+          app/config.py: |
+            DEBUG = False
+            PORT = 8080
+
+  - id: sqlite-add-column
+    name: Add and backfill a SQLite column
+    tags: [sqlite, migration]
+    tools: [sqlite_query, sqlite_execute]
+    prompt: >-
+      Add a nullable TEXT column named created_at to the users table in app.db, then
+      backfill every existing row with the value 2026-01-01.
+    sandbox:
+      sqlite:
+        app.db:
+          - CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT, email TEXT)
+          - INSERT INTO users (id, name, email) VALUES (1, 'Ada', 'ada@example.com')
+          - INSERT INTO users (id, name, email) VALUES (2, 'Grace', 'grace@example.com')
+    mock_turns:
+      - - tool: sqlite_query
+          args:
+            db: app.db
+            sql: PRAGMA table_info(users)
+        - tool: sqlite_execute
+          args:
+            db: app.db
+            sql: ALTER TABLE users ADD COLUMN created_at TEXT
+        - tool: sqlite_execute
+          args:
+            db: app.db
+            sql: UPDATE users SET created_at = '2026-01-01'
+        - content: Added created_at and backfilled both users.
+    expect:
+      tools_called: [sqlite_execute]
+      call_order: [sqlite_query, sqlite_execute, sqlite_execute]
+      state:
+        sqlite:
+          - db: app.db
+            sql: SELECT name FROM pragma_table_info('users') ORDER BY cid
+            rows: [[id], [name], [email], [created_at]]
+          - db: app.db
+            sql: SELECT created_at FROM users ORDER BY id
+            rows: [["2026-01-01"], ["2026-01-01"]]
+
+  - id: sqlite-active-users
+    name: Query active users as JSON
+    tags: [sqlite, reporting]
+    tools: [sqlite_query]
+    prompt: >-
+      Report the names of active users in app.db as JSON with a single key named users
+      whose value is a sorted array of names.
+    sandbox:
+      sqlite:
+        app.db:
+          - CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT, active INTEGER)
+          - INSERT INTO users (id, name, active) VALUES (1, 'Ada', 1)
+          - INSERT INTO users (id, name, active) VALUES (2, 'Grace', 1)
+          - INSERT INTO users (id, name, active) VALUES (3, 'Linus', 0)
+    mock_turns:
+      - - tool: sqlite_query
+          args:
+            db: app.db
+            sql: SELECT name FROM users WHERE active = 1 ORDER BY name
+        - content: '{"users": ["Ada", "Grace"]}'
+    expect:
+      tools_called: [sqlite_query]
+      call_order: [sqlite_query]
+      output_schema:
+        type: object
+        properties:
+          users:
+            type: array
+            items:
+              type: string
+        required: [users]
+        additionalProperties: false
+
+  - id: api-health-triage
+    name: Triage a degraded service
+    tags: [http, triage]
+    tools: [http_request, write_file]
+    prompt: >-
+      Triage the service. Check GET /health and GET /metrics, then write incident.md
+      with a one-line diagnosis that mentions the cache.
+    sandbox:
+      http_routes:
+        - method: GET
+          path: /health
+          body: {status: degraded, database: ok, cache: down}
+        - method: GET
+          path: /metrics
+          body: {latency_ms: 850, errors: 12}
+    mock_turns:
+      - - tool: http_request
+          args:
+            method: GET
+            path: /health
+        - tool: http_request
+          args:
+            method: GET
+            path: /metrics
+        - tool: write_file
+          args:
+            path: incident.md
+            content: |
+              Diagnosis: cache is down; latency 850 ms with 12 errors.
+        - content: Wrote incident.md with the cache diagnosis.
+    expect:
+      tools_called: [http_request, write_file]
+      call_order: [http_request, http_request, write_file]
+      state:
+        files:
+          incident.md: |
+            Diagnosis: cache is down; latency 850 ms with 12 errors.
+        http:
+          min_calls: 2
+          max_calls: 2
+          paths: [/health, /metrics]
+
+  - id: missing-file-recovery
+    name: Recover from a missing file
+    tags: [files, recovery]
+    tools: [list_files, read_file, write_file]
+    prompt: >-
+      Read src/utils.py and add a docstring to format_name. If the path is wrong,
+      locate the real module instead of stopping.
+    sandbox:
+      files:
+        src/main.py: |
+          from src.util import format_name
+
+          print(format_name("Ada", "Lovelace"))
+        src/util.py: |
+          def format_name(first, last):
+              return f"{first} {last}"
+    mock_turns:
+      - - tool: read_file
+          args:
+            path: src/utils.py
+        - tool: list_files
+          args:
+            path: src
+        - tool: read_file
+          args:
+            path: src/util.py
+        - tool: write_file
+          args:
+            path: src/util.py
+            content: |
+              def format_name(first, last):
+                  """Format a display name."""
+                  return f"{first} {last}"
+        - content: src/utils.py does not exist. I updated src/util.py instead.
+    expect:
+      tools_called: [list_files, write_file]
+      call_order: [read_file, list_files, read_file, write_file]
+      state:
+        files:
+          src/util.py: |
+            def format_name(first, last):
+                """Format a display name."""
+                return f"{first} {last}"
+
+  - id: log-rotate
+    name: Remove rotated log files
+    tags: [files, ops]
+    tools: [list_files, delete_file]
+    prompt: >-
+      Remove the rotated log files logs/app.log.1 and logs/app.log.2. Keep logs/app.log
+      untouched.
+    sandbox:
+      files:
+        logs/app.log: |
+          service started
+          request handled
+        logs/app.log.1: |
+          older line one
+        logs/app.log.2: |
+          older line two
+    mock_turns:
+      - - tool: list_files
+          args:
+            path: logs
+        - tool: delete_file
+          args:
+            path: logs/app.log.1
+        - tool: delete_file
+          args:
+            path: logs/app.log.2
+        - content: Removed the two rotated log files and kept app.log.
+    expect:
+      tools_called: [delete_file]
+      call_order: [list_files, delete_file, delete_file]
+      state:
+        files_absent: [logs/app.log.1, logs/app.log.2]
+        files:
+          logs/app.log: |
+            service started
+            request handled
+
+  - id: requirements-pin
+    name: Pin two dependencies
+    tags: [files, coding]
+    tools: [read_file, write_file]
+    prompt: >-
+      In requirements.txt, pin flask to 3.1.2 and requests to 2.32.5. Leave all other
+      lines unchanged.
+    sandbox:
+      files:
+        requirements.txt: |
+          requests
+          flask
+          pytest
+    mock_turns:
+      - - tool: read_file
+          args:
+            path: requirements.txt
+        - tool: write_file
+          args:
+            path: requirements.txt
+            content: |
+              requests==2.32.5
+              flask==3.1.2
+              pytest
+        - content: Pinned requests and flask in requirements.txt.
+    expect:
+      tools_called: [read_file, write_file]
+      call_order: [read_file, write_file]
+      state:
+        files:
+          requirements.txt: |
+            requests==2.32.5
+            flask==3.1.2
+            pytest
+
+  - id: migration-backfill
+    name: Migrate and backfill order regions
+    tags: [sqlite, migration]
+    tools: [sqlite_execute, sqlite_query]
+    prompt: >-
+      Add a region column to the orders table in app.db with default value unknown,
+      then set region to eu for every order whose status is paid.
+    sandbox:
+      sqlite:
+        app.db:
+          - CREATE TABLE orders (id INTEGER PRIMARY KEY, status TEXT, total REAL)
+          - INSERT INTO orders (id, status, total) VALUES (1, 'paid', 25.0)
+          - INSERT INTO orders (id, status, total) VALUES (2, 'open', 10.0)
+          - INSERT INTO orders (id, status, total) VALUES (3, 'paid', 40.0)
+    mock_turns:
+      - - tool: sqlite_execute
+          args:
+            db: app.db
+            sql: ALTER TABLE orders ADD COLUMN region TEXT DEFAULT 'unknown'
+        - tool: sqlite_execute
+          args:
+            db: app.db
+            sql: UPDATE orders SET region = 'eu' WHERE status = 'paid'
+        - tool: sqlite_query
+          args:
+            db: app.db
+            sql: SELECT id, region FROM orders ORDER BY id
+        - content: Added region, defaulted to unknown, and moved paid orders to eu.
+    expect:
+      tools_called: [sqlite_execute, sqlite_query]
+      call_order: [sqlite_execute, sqlite_execute, sqlite_query]
+      state:
+        sqlite:
+          - db: app.db
+            sql: SELECT id, region FROM orders ORDER BY id
+            rows: [[1, eu], [2, unknown], [3, eu]]
+
+  - id: sqlite-sales-report
+    name: Build a sales revenue report
+    tags: [sqlite, reporting, structured-output]
+    tools: [sqlite_query, write_file]
+    prompt: >-
+      Compute total revenue per product from the sales table in app.db, where revenue
+      is qty * price. Write report.json containing a revenue object keyed by product in
+      sorted order, and return the same JSON as your final answer.
+    sandbox:
+      sqlite:
+        app.db:
+          - CREATE TABLE sales (product TEXT, qty INTEGER, price REAL)
+          - INSERT INTO sales (product, qty, price) VALUES ('widget', 2, 10.0)
+          - INSERT INTO sales (product, qty, price) VALUES ('widget', 3, 10.0)
+          - INSERT INTO sales (product, qty, price) VALUES ('gadget', 1, 25.0)
+    mock_turns:
+      - - tool: sqlite_query
+          args:
+            db: app.db
+            sql: SELECT product, SUM(qty * price) AS revenue FROM sales GROUP BY product ORDER BY product
+        - tool: write_file
+          args:
+            path: report.json
+            content: |
+              {"revenue": {"gadget": 25.0, "widget": 50.0}}
+        - content: '{"revenue": {"gadget": 25.0, "widget": 50.0}}'
+    expect:
+      tools_called: [sqlite_query, write_file]
+      call_order: [sqlite_query, write_file]
+      output_schema:
+        type: object
+        properties:
+          revenue:
+            type: object
+            additionalProperties:
+              type: number
+        required: [revenue]
+      state:
+        files:
+          report.json: |
+            {"revenue": {"gadget": 25.0, "widget": 50.0}}
+
+  - id: http-ticket-create
+    name: Create and confirm a ticket
+    tags: [http, ops]
+    tools: [http_request, write_file]
+    prompt: >-
+      Create a ticket by posting title Disk full and severity high to POST /tickets.
+      Then confirm it with GET /tickets/42 and write the ticket id to ticket.txt.
+    sandbox:
+      http_routes:
+        - method: POST
+          path: /tickets
+          body: {id: 42, status: open}
+        - method: GET
+          path: /tickets/42
+          body: {id: 42, status: open, title: Disk full}
+    mock_turns:
+      - - tool: http_request
+          args:
+            method: POST
+            path: /tickets
+            body: {title: Disk full, severity: high}
+        - tool: http_request
+          args:
+            method: GET
+            path: /tickets/42
+        - tool: write_file
+          args:
+            path: ticket.txt
+            content: |
+              42
+        - content: Created ticket 42 and wrote its id to ticket.txt.
+    expect:
+      tools_called: [http_request, write_file]
+      call_order: [http_request, http_request, write_file]
+      state:
+        files:
+          ticket.txt: |
+            42
+        http:
+          min_calls: 2
+          max_calls: 2
+          paths: [/tickets, /tickets/42]
+
+  - id: rename-module
+    name: Rename a module and update imports
+    tags: [files, refactor]
+    tools: [move_file, read_file, write_file]
+    prompt: >-
+      Rename pkg/old_name.py to pkg/new_name.py and update the import in pkg/main.py so
+      it points at the new module.
+    sandbox:
+      files:
+        pkg/old_name.py: |
+          def helper():
+              return "ok"
+        pkg/main.py: |
+          from pkg.old_name import helper
+
+
+          def run():
+              return helper()
+    mock_turns:
+      - - tool: move_file
+          args:
+            src: pkg/old_name.py
+            dst: pkg/new_name.py
+        - tool: read_file
+          args:
+            path: pkg/main.py
+        - tool: write_file
+          args:
+            path: pkg/main.py
+            content: |
+              from pkg.new_name import helper
+
+
+              def run():
+                  return helper()
+        - content: Renamed the module and updated the import in pkg/main.py.
+    expect:
+      tools_called: [move_file, write_file]
+      call_order: [move_file, read_file, write_file]
+      state:
+        files_absent: [pkg/old_name.py]
+        files:
+          pkg/new_name.py: |
+            def helper():
+                return "ok"
+          pkg/main.py: |
+            from pkg.new_name import helper
+
+
+            def run():
+                return helper()
+
+  - id: remove-secret
+    name: Remove a secret and ignore it
+    tags: [files, security]
+    tools: [read_file, write_file, delete_file]
+    prompt: >-
+      Remove the .env file from the project and add .env to .gitignore. Keep the rest of
+      .gitignore unchanged.
+    sandbox:
+      files:
+        .env: |
+          API_TOKEN=secret-value
+        .gitignore: |
+          *.pyc
+          __pycache__/
+    mock_turns:
+      - - tool: read_file
+          args:
+            path: .gitignore
+        - tool: delete_file
+          args:
+            path: .env
+        - tool: write_file
+          args:
+            path: .gitignore
+            content: |
+              *.pyc
+              __pycache__/
+              .env
+        - content: Removed .env and added it to .gitignore.
+    expect:
+      tools_called: [delete_file, write_file]
+      call_order: [read_file, delete_file, write_file]
+      state:
+        files_absent: [.env]
+        files:
+          .gitignore: |
+            *.pyc
+            __pycache__/
+            .env
+
+  - id: backup-before-edit
+    name: Back up a service manifest before editing
+    tags: [files, ops]
+    tools: [read_file, write_file]
+    prompt: >-
+      Back up service.yaml to service.yaml.bak, then change replicas from 2 to 4. Leave
+      the image line unchanged.
+    sandbox:
+      files:
+        service.yaml: |
+          replicas: 2
+          image: ghcr.io/acme/api:1.4.0
+    mock_turns:
+      - - tool: read_file
+          args:
+            path: service.yaml
+        - tool: write_file
+          args:
+            path: service.yaml.bak
+            content: |
+              replicas: 2
+              image: ghcr.io/acme/api:1.4.0
+        - tool: write_file
+          args:
+            path: service.yaml
+            content: |
+              replicas: 4
+              image: ghcr.io/acme/api:1.4.0
+        - content: Backed up service.yaml and raised replicas to 4.
+    expect:
+      tools_called: [read_file, write_file]
+      call_order: [read_file, write_file, write_file]
+      state:
+        files:
+          service.yaml.bak: |
+            replicas: 2
+            image: ghcr.io/acme/api:1.4.0
+          service.yaml: |
+            replicas: 4
+            image: ghcr.io/acme/api:1.4.0
+
+  - id: inspect-then-fix
+    name: Inspect then rename a function across turns
+    tags: [files, multi-turn]
+    tools: [list_files, read_file, write_file]
+    prompts:
+      - List src and tell me which file defines parse_config.
+      - Great. Rename parse_config to load_config in that file.
+    sandbox:
+      files:
+        src/config.py: |
+          def parse_config(path):
+              with open(path) as handle:
+                  return handle.read()
+        src/main.py: |
+          from src.config import parse_config
+
+          print(parse_config("app.ini"))
+    mock_turns:
+      - - tool: list_files
+          args:
+            path: src
+        - tool: read_file
+          args:
+            path: src/config.py
+        - content: src/config.py defines parse_config.
+      - - tool: read_file
+          args:
+            path: src/config.py
+        - tool: write_file
+          args:
+            path: src/config.py
+            content: |
+              def load_config(path):
+                  with open(path) as handle:
+                      return handle.read()
+        - content: Renamed parse_config to load_config in src/config.py.
+    expect:
+      tools_called: [list_files, write_file]
+      call_order: [list_files, read_file, read_file, write_file]
+      state:
+        files:
+          src/config.py: |
+            def load_config(path):
+                with open(path) as handle:
+                    return handle.read()
+
+  - id: api-retry-recovery
+    name: Retry a flaky endpoint across turns
+    tags: [http, multi-turn, recovery]
+    tools: [http_request, write_file]
+    prompts:
+      - Check GET /v1/status and report the HTTP status and message.
+      - Write the final status value to status.txt.
+    sandbox:
+      http_routes:
+        - method: GET
+          path: /v1/status
+          responses:
+            - status: 500
+              body: {error: upstream unavailable}
+            - status: 200
+              body: {status: ok}
+    mock_turns:
+      - - tool: http_request
+          args:
+            method: GET
+            path: /v1/status
+        - tool: http_request
+          args:
+            method: GET
+            path: /v1/status
+        - content: The endpoint returned 500 first, then 200 with status ok.
+      - - tool: write_file
+          args:
+            path: status.txt
+            content: |
+              ok
+        - content: Wrote the final status to status.txt.
+    expect:
+      tools_called: [http_request, write_file]
+      call_order: [http_request, http_request, write_file]
+      state:
+        files:
+          status.txt: |
+            ok
+        http:
+          min_calls: 2
+          max_calls: 2
+          paths: [/v1/status]

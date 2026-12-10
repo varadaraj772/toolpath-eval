@@ -1,0 +1,517 @@
+# toolpath-eval
+
+Deterministic trajectory regression testing for tool-calling agents on local
+OpenAI-compatible endpoints. Built for Ollama, MLX, llama.cpp, and vLLM. No paid API
+keys are required, and the bundled suite runs fully offline.
+
+Agent changes rarely fail with a single bad string. They fail by selecting the wrong
+tool, skipping a step, repeating a loop, passing invalid arguments, or leaving the
+filesystem in the wrong state. `toolpath-eval` records the full trajectory, asserts on
+tool behavior and sandbox state, classifies the failure, and produces a Markdown diff
+that can be attached to a pull request.
+
+## Architecture
+
+![toolpath-eval architecture](docs/architecture.svg)
+
+1. **Scenario loader** reads local YAML suites, BFCL v3, or Glaive v2. Dataset reads
+   use `streaming=True` by default.
+2. **Deterministic sandbox** provides an in-memory filesystem, real SQLite databases in
+   a temporary directory, and an in-process HTTP router. Final state is canonicalized
+   and hashed with SHA-256.
+3. **Local runner** calls any OpenAI-compatible `/v1/chat/completions` endpoint, handles
+   multi-turn tool loops, and records latency, token usage, retries, and validation
+   errors.
+4. **Assertions and failure classifier** apply deterministic checks and map every
+   failed trajectory to one taxonomy mode.
+5. **Regression diff** compares two run reports on pass rate, p95 latency, tokens per
+   task, and failure-mode deltas.
+
+## Features
+
+- Deterministic mock filesystem, SQLite, and HTTP routes with a reproducible state hash.
+- Single-turn and multi-turn tool-calling trajectories.
+- Raw and parsed tool arguments, Pydantic validation errors, per-call latency, retry
+  count, prompt/completion tokens, tokens per second, and sandbox diff.
+- The required assertions, dataset ground-truth argument matching, and a tool-call cap.
+- Six exact failure modes with stable precedence.
+- SQLite persistence in bounded batches with `gc.collect()` after each flush.
+- Streaming adapters for BFCL v3 and Glaive Function Calling v2.
+- 15 bundled coding and operations scenarios that need zero downloads.
+- CLI commands: `run`, `diff`, `inspect`, `publish`.
+- Offline benchmark with a real local OpenAI-compatible HTTP server and deterministic
+  fault injection.
+
+## Install
+
+Python 3.10 or newer is required. The project was verified with Python 3.12.13.
+
+```bash
+cd toolpath-eval
+python3 -m venv .venv
+.venv/bin/pip install --upgrade pip
+.venv/bin/pip install -e ".[dev]"
+```
+
+Runtime dependencies: `pydantic`, `openai`, `datasets`, `huggingface-hub`, `psutil`,
+and `pyyaml`. SQLite is part of the Python standard library.
+
+## Quick start: zero downloads
+
+```bash
+.venv/bin/toolpath-eval run \
+  --suite scenarios/core_ops.yaml \
+  --offline \
+  --out run_a.json
+
+.venv/bin/toolpath-eval run \
+  --suite scenarios/core_ops.yaml \
+  --offline \
+  --fault-profile degraded \
+  --out run_b.json
+
+.venv/bin/toolpath-eval diff run_a.json run_b.json
+```
+
+`--offline` replays scripted plans through the runner. It makes no network requests and
+needs no model server. Use it to validate the harness, assertions, and report pipeline.
+
+## Quick start: Ollama
+
+```bash
+ollama serve
+ollama pull qwen3:8b
+
+.venv/bin/toolpath-eval run \
+  --suite scenarios/core_ops.yaml \
+  --base-url http://localhost:11434/v1 \
+  --model qwen3:8b \
+  --out run_a.json
+```
+
+Ollama accepts any non-empty API key, so the default `local` value is used. To use an
+endpoint that validates keys:
+
+```bash
+export OPENAI_API_KEY=your-local-key
+```
+
+Other common local base URLs:
+
+| Runtime | Typical base URL |
+| --- | --- |
+| Ollama | `http://localhost:11434/v1` |
+| MLX (`mlx_lm.server`) | `http://localhost:8080/v1` |
+| llama.cpp (`llama-server`) | `http://localhost:8080/v1` |
+| vLLM | `http://localhost:8000/v1` |
+
+## CLI reference
+
+### `run`
+
+```bash
+toolpath-eval run --suite scenarios/core_ops.yaml \
+  --base-url http://localhost:11434/v1 --model qwen3:8b --out run.json
+```
+
+| Flag | Meaning |
+| --- | --- |
+| `--suite PATH` | YAML suite. Defaults to `scenarios/core_ops.yaml`. |
+| `--dataset {bfcl,glaive}` | Load a Hugging Face dataset instead of YAML. |
+| `--split NAME` | BFCL split, default `simple`. |
+| `--limit N` | Run at most N scenarios. |
+| `--base-url URL` | OpenAI-compatible base URL, required unless `--offline`. |
+| `--model NAME` | Served model name, required unless `--offline`. |
+| `--api-key KEY` | Defaults to `OPENAI_API_KEY`, then `local`. |
+| `--out PATH` | Run report JSON, default `run.json`. |
+| `--run-id ID` | Stable run identifier. |
+| `--store PATH` | Persist trajectories to SQLite incrementally. |
+| `--batch-size N` | SQLite flush batch size, default 32. |
+| `--max-retries N` | Retries per model call, default 2. |
+| `--request-timeout S` | Cap each model request in seconds. |
+| `--min-free-ram-mb N` | RAM pre-flight threshold, default 512. Use 0 to disable. |
+| `--offline` | Use the scripted mock model. |
+| `--fault-profile {baseline,degraded}` | Offline fault injection profile. |
+| `--no-streaming` | Disable Hugging Face streaming. |
+| `--fail-on-failure` | Exit 1 when any scenario fails. |
+| `--quiet` | Suppress per-task progress. |
+
+### `diff`
+
+```bash
+toolpath-eval diff run_a.json run_b.json
+toolpath-eval diff run_a.json run_b.json --out regression.md --fail-on-regression
+```
+
+The Markdown output compares pass rate, p95 latency, tokens per task, retries, and each
+failure mode. It also lists task-level regressions and fixes. `--fail-on-regression`
+returns exit code 1 when the verdict starts with `REGRESSION`.
+
+### `inspect`
+
+```bash
+toolpath-eval inspect run.json
+toolpath-eval inspect run.json --task cfg-disable-debug
+toolpath-eval inspect run.json --task cfg-disable-debug --json
+```
+
+The human-readable view shows every turn, tool call, raw and parsed arguments, tool
+result, validation error, sandbox diff, state hash, and assertion outcome.
+
+### `publish`
+
+```bash
+export HF_TOKEN=...
+toolpath-eval publish \
+  --run run_a.json \
+  --repo-id your-user/toolpath-eval-results \
+  --private
+```
+
+Publishing is an explicit command only. It is never triggered by `run`, `diff`,
+`inspect`, or the benchmark. The command creates a dataset repository if needed and
+uploads the report to `runs/<filename>` by default. Use `--public` to publish publicly.
+
+## Offline benchmark
+
+![Offline regression report](docs/regression_report.svg)
+
+Generated by:
+
+```bash
+.venv/bin/python benchmarks/run_local_eval.py --offline
+```
+
+Latest artifact: `benchmarks/results.json`.
+
+| Metric | Baseline | Fault-injected | Delta |
+| --- | ---: | ---: | ---: |
+| Pass rate | 100.0% (15/15) | 60.0% (9/15) | -40.0 pp |
+| p50 latency | 10.0 ms | 10.4 ms | +4.0% |
+| p95 latency | 27.7 ms | 175.9 ms | +535.1% |
+| Tokens per task | 744 | 659 | -11.5% |
+| Failures | 0 | 6 | +6 |
+| Retries | 0 | 0 | +0 |
+| Suite runtime | 0.215 s | 0.698 s | n/a |
+
+The degraded run injects one fault per taxonomy mode: wrong final state, invalid tool
+arguments, wrong tool selection, an identical call loop, a premature stop, and a
+server timeout. Each mode appears exactly once in the failure table. All 30
+trajectories were persisted to SQLite in four batches of eight, and the full benchmark
+completed in about 1.0 second.
+
+These are harness and mock-server numbers, not GPU inference numbers. They demonstrate
+that the full OpenAI SDK path, sandbox, assertions, classifier, persistence, and diff
+pipeline work offline. In offline mode token counts are estimated from text length; live
+runs use server-reported usage when the endpoint returns it.
+
+## Hugging Face datasets
+
+Both adapters were verified against the current repository layouts in December 2026.
+Streaming is the default.
+
+### BFCL v3
+
+Repository: `gorilla-llm/Berkeley-Function-Calling-Leaderboard`
+
+The loader reads `BFCL_v3_<split>.json` as JSON Lines and joins it with
+`possible_answer/BFCL_v3_<split>.json` in lockstep. BFCL's Python-style `dict` parameter
+type is normalized to JSON Schema `object`. Ground-truth argument alternatives are
+preserved as accepted-value lists.
+
+```bash
+.venv/bin/toolpath-eval run \
+  --dataset bfcl --split simple --limit 25 \
+  --base-url http://localhost:11434/v1 --model qwen3:8b \
+  --out bfcl_simple.json
+```
+
+Available splits include `simple`, `multiple`, `parallel`, `parallel_multiple`,
+`multi_turn_base`, `sql`, `java`, and `javascript`. Splits without a ground-truth file,
+such as `irrelevance` and `rest`, load without expected calls; irrelevance splits add a
+zero tool-call cap. Use `--limit` for quick checks.
+
+### Glaive Function Calling v2
+
+Repository: `glaiveai/glaive-function-calling-v2`
+
+The repository contains one large JSON array file, `glaive-function-calling-v2.json`.
+The loader extracts tool definitions from the system message and parses the
+`<functioncall>` / `FUNCTION RESPONSE` chat format. Glaive writes arguments as a
+single-quoted JSON string inside a double-quoted object; the parser handles that
+non-standard form.
+
+```bash
+.venv/bin/toolpath-eval run \
+  --dataset glaive --limit 50 \
+  --base-url http://localhost:11434/v1 --model qwen3:8b \
+  --out glaive.json
+```
+
+Because the source is a single 271 MB JSON array, always set `--limit` for a focused
+run. `streaming=True` is still passed to `datasets`; streaming behavior for a single
+array file depends on the dataset backend.
+
+Python API:
+
+```python
+from toolpath_eval.loaders import load_bfcl, load_glaive
+
+bfcl = load_bfcl(split="simple", limit=10, streaming=True)
+glaive = load_glaive(limit=10, streaming=True)
+```
+
+## Scenario format
+
+```yaml
+suite_id: core-ops
+name: Core operations
+system: |
+  You are a careful tool-using operations agent.
+default_tools: [list_files, read_file, write_file, sqlite_query, sqlite_execute, http_request]
+
+scenarios:
+  - id: cfg-disable-debug
+    name: Disable debug mode
+    tools: [read_file, write_file]
+    prompt: In app/config.py disable debug mode and set the port to 8080.
+    sandbox:
+      files:
+        app/config.py: |
+          DEBUG = True
+          PORT = 8000
+    expect:
+      tools_called: [read_file, write_file]
+      call_order: [read_file, write_file]
+      no_loop: 3
+      state:
+        files:
+          app/config.py: |
+            DEBUG = False
+            PORT = 8080
+    mock_turns:
+      - - tool: read_file
+          args: {path: app/config.py}
+        - tool: write_file
+          args:
+            path: app/config.py
+            content: |
+              DEBUG = False
+              PORT = 8080
+        - content: Updated app/config.py.
+```
+
+`mock_turns` is used only by offline replay. Live runs ignore it. A scenario may define
+one `prompt` or a list of `prompts` for multi-turn execution. `mock_turns` must align
+one-to-one with user turns.
+
+Supported sandbox configuration:
+
+```yaml
+sandbox:
+  files:
+    app/config.py: |
+      DEBUG = True
+  sqlite:
+    app.db:
+      - CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT)
+      - INSERT INTO users (name) VALUES ('Ada')
+  http_routes:
+    - method: GET
+      path: /flaky
+      responses:
+        - {status: 500, body: {error: temporary}}
+        - {status: 200, body: {status: ok}}
+```
+
+Built-in tools: `list_files`, `read_file`, `write_file`, `delete_file`, `move_file`,
+`sqlite_query`, `sqlite_execute`, and `http_request`. External tools declared by dataset
+adapters are validated against their JSON Schema and return a deterministic stub result.
+
+## Assertion API
+
+All assertions are pure functions. They do not call a model and are safe to use in CI.
+
+```python
+from toolpath_eval.assertions import (
+    assert_tool_called,
+    assert_call_order,
+    assert_no_loop,
+    assert_pydantic_output,
+    assert_state_matches,
+    evaluate,
+)
+```
+
+| Function | Behavior |
+| --- | --- |
+| `assert_tool_called(trajectory, name, min_times=1)` | Requires at least N calls to a tool. |
+| `assert_call_order(trajectory, expected)` | Checks that `expected` appears as an ordered subsequence. Extra calls are allowed unless you also constrain them. |
+| `assert_max_tool_calls(trajectory, maximum)` | Caps the total number of tool calls. BFCL irrelevance splits use a cap of zero. |
+| `assert_no_loop(trajectory, max_repeats=3)` | Fails on three consecutive identical calls, or on repeated 2-3 call cycles with at least three calls. |
+| `assert_pydantic_output(trajectory, schema)` | Parses the final assistant message, optionally strips a Markdown code fence, and validates it against a Pydantic model or a practical JSON Schema subset. |
+| `assert_state_matches(sandbox, expected)` | Compares exact file content, substring content, absent files, SQLite query rows, and HTTP call counts and paths. |
+| `assert_tool_arguments(trajectory, expected_calls)` | Matches dataset ground truth in order, including accepted-value alternatives and optional arguments. |
+| `evaluate(scenario, trajectory, sandbox)` | Runs the scenario's expected checks and returns an `EvaluationResult`. |
+
+Example:
+
+```python
+from toolpath_eval.assertions import evaluate
+from toolpath_eval.memory import BoundedTrajectoryStore
+from toolpath_eval.mockllm import ScriptedBackend
+from toolpath_eval.loaders import load_suite
+from toolpath_eval.runner import run_suite
+
+suite = load_suite("scenarios/core_ops.yaml")
+backend = ScriptedBackend(suite)
+with BoundedTrajectoryStore("runs.sqlite3", batch_size=8) as store:
+    trajectories = run_suite(
+        suite.scenarios, backend, "mock", "example-run", store=store
+    )
+```
+
+`run_suite` creates a fresh sandbox per scenario, runs the trajectory, evaluates it, and
+closes the sandbox before moving on.
+
+### Failure precedence
+
+Every failed trajectory receives exactly one mode. The first matching rule wins:
+
+1. `TIMEOUT`
+2. `SCHEMA_VALIDATION_ERROR`
+3. `INFINITE_LOOP`
+4. `PREMATURE_STOP`
+5. `WRONG_TOOL_SELECTED`
+6. `SANDBOX_STATE_MISMATCH`
+
+Unexpected runner errors are reported as `PREMATURE_STOP` with the original error in
+`failure_detail`.
+
+## Failure taxonomy
+
+| Failure mode | Meaning |
+| --- | --- |
+| `SCHEMA_VALIDATION_ERROR` | Tool arguments or final structured output failed Pydantic validation. |
+| `WRONG_TOOL_SELECTED` | Wrong tool, skipped required tool, out-of-order calls, or incorrect argument values. |
+| `INFINITE_LOOP` | Identical tool and argument cycle repeated without progress. |
+| `PREMATURE_STOP` | Agent stopped before required work, or hit the step limit. |
+| `SANDBOX_STATE_MISMATCH` | Final files, SQLite rows, or HTTP calls did not match the specification. |
+| `TIMEOUT` | The scenario exceeded its wall-clock deadline. |
+
+## Memory safety
+
+The suite runner applies four guardrails:
+
+1. `psutil.virtual_memory().available` is checked before a run. The default minimum is
+   512 MB. The CLI aborts with a clear error when free RAM is below the threshold.
+2. Hugging Face datasets are requested with `streaming=True` by default, so a split is
+   not loaded into RAM.
+3. `BoundedTrajectoryStore` buffers at most `batch_size` trajectories, commits with
+   `executemany`, and calls `gc.collect()` after each flush. SQLite uses WAL mode.
+4. Each sandbox owns a temporary directory and closes its SQLite connections. The
+   directory is removed when the sandbox exits.
+
+`tests/test_memory_leaks.py` runs 30 trajectories after a five-run warm-up and asserts:
+
+- tracemalloc growth below 512 KiB.
+- RSS growth below 64 MiB.
+- all 35 trajectories persisted.
+- bounded batch flushing.
+
+The test uses the deterministic scripted backend, so it runs without a server.
+
+## Trajectory record
+
+Each trajectory includes:
+
+- `task_id`, `run_id`, model, base URL, profile, start time, duration.
+- Full message history and per-turn records.
+- Tool calls with `raw_arguments`, parsed `arguments`, parse errors, schema errors,
+  result, error flag, and per-call latency.
+- Prompt/completion/total tokens, tokens per second, retries, and whether usage was
+  estimated.
+- Initial and final state SHA-256, sandbox diff, stop reason, timeout flag.
+- Pass/fail, failure mode, failure detail, and every assertion result.
+
+Run reports add pass rate, p50/p95/mean latency, tokens per task, failure counts,
+environment versions, and suite metadata.
+
+## Verification
+
+```bash
+.venv/bin/ruff check src benchmarks tests
+.venv/bin/pip check
+.venv/bin/pytest -v
+.venv/bin/python benchmarks/run_local_eval.py --offline
+```
+
+Observed in this build:
+
+- `ruff check`: all checks passed.
+- `pip check`: no broken requirements.
+- `pytest`: 37 passed in about 1.2 seconds on Python 3.12.13.
+- Offline benchmark: 30 trajectories in about 1.0 second, results saved to
+  `benchmarks/results.json`.
+
+Tests use a threaded local OpenAI-compatible HTTP server on an ephemeral port. They do
+not require network access, a GPU, or an API key. Stop criteria are deterministic; the
+offline timeout fault uses a 0.6 second server delay against a 0.5 second request
+timeout.
+
+## Project layout
+
+```text
+toolpath-eval/
+├── pyproject.toml
+├── README.md
+├── LICENSE
+├── .gitignore
+├── docs/
+│   ├── architecture.svg
+│   └── regression_report.svg
+├── scenarios/
+│   └── core_ops.yaml
+├── src/toolpath_eval/
+│   ├── __init__.py
+│   ├── assertions.py
+│   ├── cli.py
+│   ├── loaders.py
+│   ├── memory.py
+│   ├── mockllm.py
+│   ├── reporter.py
+│   ├── runner.py
+│   └── sandbox.py
+├── benchmarks/
+│   ├── run_local_eval.py
+│   └── results.json
+└── tests/
+    ├── conftest.py
+    ├── test_assertions.py
+    ├── test_cli_diff.py
+    ├── test_loaders.py
+    ├── test_memory_leaks.py
+    └── test_sandbox.py
+```
+
+## Design notes and limitations
+
+- Determinism is enforced in the sandbox, not in the model. Requests use temperature 0,
+  but local servers can still vary with quantization, sampling defaults, and context
+  handling. Re-run a failing task with `inspect` to see the exact trajectory.
+- The sandbox HTTP layer is an in-process router. It is deterministic and records every
+  call, but it is not a general HTTP proxy.
+- Dataset scenarios use stub results for external functions. Argument validity and tool
+  selection are asserted; remote side effects are not executed.
+- `assert_pydantic_output` supports a practical JSON Schema subset: object properties,
+  required fields, arrays, nested objects, enums as primitive types, and scalar types.
+  Use a real Pydantic model for richer validation.
+- State expectations are declarative. SQLite checks run against the live sandbox at
+  evaluation time.
+- Offline token counts are estimates. Live counts prefer the endpoint's `usage` object.
+- `publish` is intentionally manual. Nothing in the framework uploads artifacts on its
+  own.
+
+## License
+
+Apache-2.0. See `pyproject.toml`.

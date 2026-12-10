@@ -1,0 +1,49 @@
+"""Toolpath Eval: deterministic trajectory regression testing for tool-calling agents.
+
+The public API is intentionally small. Most users drive the framework through the
+``toolpath-eval`` CLI, while library users combine the sandbox, runner, and assertion
+helpers directly.
+"""
+
+from __future__ import annotations
+
+__version__ = "0.1.0"
+
+from .assertions import (
+    AssertionResult,
+    EvaluationResult,
+    FailureMode,
+    assert_call_order,
+    assert_max_tool_calls,
+    assert_no_loop,
+    assert_pydantic_output,
+    assert_state_matches,
+    assert_tool_called,
+    evaluate,
+)
+from .loaders import Scenario, Suite, load_suite
+from .runner import Trajectory, TrajectoryRunner
+from .sandbox import Sandbox, SandboxConfig, SandboxState, ToolSpec
+
+__all__ = [
+    "AssertionResult",
+    "EvaluationResult",
+    "FailureMode",
+    "Sandbox",
+    "SandboxConfig",
+    "SandboxState",
+    "Scenario",
+    "Suite",
+    "ToolSpec",
+    "Trajectory",
+    "TrajectoryRunner",
+    "__version__",
+    "assert_call_order",
+    "assert_max_tool_calls",
+    "assert_no_loop",
+    "assert_pydantic_output",
+    "assert_state_matches",
+    "assert_tool_called",
+    "evaluate",
+    "load_suite",
+]

@@ -1,0 +1,607 @@
+"""Multi-turn tool-calling execution against OpenAI-compatible endpoints.
+
+``TrajectoryRunner`` is deliberately backend-agnostic. The production backend talks to
+any OpenAI-compatible ``/v1`` endpoint (Ollama, MLX, llama.cpp, vLLM). The scripted
+backend used by tests and ``--offline`` implements the same protocol without a network.
+
+Every step is recorded: raw and parsed arguments, schema validation errors, tool
+results, per-call latency, retry counts, token usage, and the final sandbox hash.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import time
+from collections.abc import Callable
+from datetime import datetime, timezone
+from typing import Any, Protocol
+
+from openai import (
+    APIConnectionError,
+    APIStatusError,
+    APITimeoutError,
+    OpenAI,
+    RateLimitError,
+)
+from pydantic import BaseModel, ConfigDict, Field
+
+from .loaders import Scenario
+from .sandbox import Sandbox, SandboxDiff, ToolSpec
+
+JSONDict = dict[str, Any]
+
+
+class RunnerError(RuntimeError):
+    """Raised when a trajectory cannot be executed."""
+
+
+class LLMTimeoutError(RunnerError):
+    """Raised when the model call exceeds the scenario deadline."""
+
+
+# ---------------------------------------------------------------------------
+# Backend protocol and records
+# ---------------------------------------------------------------------------
+
+
+class Usage(BaseModel):
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    total_tokens: int = 0
+
+    def merged(self, other: Usage) -> Usage:
+        return Usage(
+            prompt_tokens=self.prompt_tokens + other.prompt_tokens,
+            completion_tokens=self.completion_tokens + other.completion_tokens,
+            total_tokens=self.total_tokens + other.total_tokens,
+        )
+
+
+class RawToolCall(BaseModel):
+    id: str
+    name: str
+    arguments: str
+
+
+class LLMResponse(BaseModel):
+    content: str | None = None
+    tool_calls: list[RawToolCall] = Field(default_factory=list)
+    usage: Usage = Field(default_factory=Usage)
+    latency_ms: float = 0.0
+    finish_reason: str | None = None
+    usage_estimated: bool = False
+
+
+class ChatBackend(Protocol):
+    def complete(
+        self,
+        messages: list[JSONDict],
+        tools: list[ToolSpec],
+        *,
+        model: str,
+        timeout: float,
+    ) -> LLMResponse: ...
+
+
+# ---------------------------------------------------------------------------
+# OpenAI-compatible backend
+# ---------------------------------------------------------------------------
+
+
+def estimate_tokens(text: str | None) -> int:
+    if not text:
+        return 0
+    return max(1, math.ceil(len(text) / 4))
+
+
+def estimate_message_tokens(messages: list[JSONDict]) -> int:
+    total = 0
+    for message in messages:
+        total += 4
+        content = message.get("content")
+        if isinstance(content, str):
+            total += estimate_tokens(content)
+        tool_calls = message.get("tool_calls")
+        if tool_calls:
+            total += estimate_tokens(json.dumps(tool_calls, default=str))
+    return total
+
+
+class OpenAIBackend:
+    """Backend for Ollama, MLX, llama.cpp, vLLM, or any OpenAI-compatible server."""
+
+    def __init__(
+        self,
+        base_url: str,
+        *,
+        api_key: str | None = None,
+        default_headers: dict[str, str] | None = None,
+    ) -> None:
+        self.base_url = base_url
+        self.client = OpenAI(
+            base_url=base_url,
+            api_key=api_key or os.environ.get("OPENAI_API_KEY") or "local",
+            max_retries=0,
+            default_headers=default_headers,
+        )
+
+    def complete(
+        self,
+        messages: list[JSONDict],
+        tools: list[ToolSpec],
+        *,
+        model: str,
+        timeout: float,
+    ) -> LLMResponse:
+        kwargs: JSONDict = {
+            "model": model,
+            "messages": messages,
+            "temperature": 0.0,
+            "timeout": timeout,
+        }
+        if tools:
+            kwargs["tools"] = [tool.as_openai_tool() for tool in tools]
+            kwargs["tool_choice"] = "auto"
+
+        started = time.perf_counter()
+        response = self.client.chat.completions.create(**kwargs)
+        latency_ms = (time.perf_counter() - started) * 1000.0
+
+        choice = response.choices[0]
+        message = choice.message
+        content = _coerce_content(message.content)
+        calls: list[RawToolCall] = []
+        for index, call in enumerate(message.tool_calls or []):
+            arguments = call.function.arguments
+            if not isinstance(arguments, str):
+                arguments = json.dumps(arguments, sort_keys=True)
+            calls.append(
+                RawToolCall(
+                    id=call.id or f"call_{index}",
+                    name=call.function.name,
+                    arguments=arguments,
+                )
+            )
+
+        usage = response.usage
+        estimated = False
+        if usage is None:
+            prompt = estimate_message_tokens(messages)
+            completion = estimate_tokens(content or "") + sum(
+                estimate_tokens(call.arguments) for call in calls
+            )
+            usage_model = Usage(
+                prompt_tokens=prompt,
+                completion_tokens=completion,
+                total_tokens=prompt + completion,
+            )
+            estimated = True
+        else:
+            prompt = int(getattr(usage, "prompt_tokens", 0) or 0)
+            completion = int(getattr(usage, "completion_tokens", 0) or 0)
+            total = int(getattr(usage, "total_tokens", 0) or 0) or (prompt + completion)
+            usage_model = Usage(
+                prompt_tokens=prompt,
+                completion_tokens=completion,
+                total_tokens=total,
+            )
+
+        return LLMResponse(
+            content=content,
+            tool_calls=calls,
+            usage=usage_model,
+            latency_ms=latency_ms,
+            finish_reason=choice.finish_reason,
+            usage_estimated=estimated,
+        )
+
+    def close(self) -> None:
+        """Release the underlying HTTP connection pool."""
+
+        self.client.close()
+
+
+def _coerce_content(value: Any) -> str | None:
+    """Normalize string or content-part lists returned by local servers."""
+
+    if value is None or isinstance(value, str):
+        return value
+    if isinstance(value, list):
+        parts: list[str] = []
+        for item in value:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict):
+                text = item.get("text")
+                if isinstance(text, str):
+                    parts.append(text)
+        if parts:
+            return "\n".join(parts)
+    return json.dumps(value, sort_keys=True, default=str)
+
+
+# ---------------------------------------------------------------------------
+# Trajectory records
+# ---------------------------------------------------------------------------
+
+
+class ToolCallRecord(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    turn: int
+    step: int
+    id: str | None = None
+    name: str
+    raw_arguments: str
+    arguments: JSONDict | None = None
+    parse_error: str | None = None
+    schema_error: str | None = None
+    result: str = ""
+    is_error: bool = False
+    latency_ms: float = 0.0
+
+    @property
+    def signature(self) -> str:
+        payload = self.arguments if self.arguments is not None else self.raw_arguments
+        return f"{self.name}:{json.dumps(payload, sort_keys=True, default=str)}"
+
+
+class TurnRecord(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    index: int
+    user: str
+    assistant_content: str | None = None
+    tool_calls: int = 0
+    usage: Usage = Field(default_factory=Usage)
+    latency_ms: float = 0.0
+
+
+class Trajectory(BaseModel):
+    """Complete record of one scenario execution."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    task_id: str
+    task_name: str = ""
+    run_id: str
+    model: str
+    base_url: str = "offline"
+    profile: str = "live"
+    started_at: str
+    duration_ms: float = 0.0
+    turns: list[TurnRecord] = Field(default_factory=list)
+    tool_calls: list[ToolCallRecord] = Field(default_factory=list)
+    messages: list[JSONDict] = Field(default_factory=list)
+    usage: Usage = Field(default_factory=Usage)
+    usage_estimated: bool = False
+    retry_count: int = 0
+    llm_latency_ms: float = 0.0
+    tokens_per_sec: float = 0.0
+    final_content: str | None = None
+    initial_state_hash: str = ""
+    final_state_hash: str = ""
+    expected_state_hash: str | None = None
+    sandbox_diff: SandboxDiff = Field(default_factory=SandboxDiff)
+    stop_reason: str = "completed"
+    timed_out: bool = False
+    error: str | None = None
+    passed: bool = False
+    failure_mode: str | None = None
+    failure_detail: str | None = None
+    assertions: list[JSONDict] = Field(default_factory=list)
+
+    @property
+    def tool_sequence(self) -> list[str]:
+        return [call.name for call in self.tool_calls]
+
+    @property
+    def total_tokens(self) -> int:
+        return self.usage.total_tokens
+
+
+# ---------------------------------------------------------------------------
+# Runner
+# ---------------------------------------------------------------------------
+
+
+class TrajectoryRunner:
+    def __init__(
+        self,
+        backend: ChatBackend,
+        model: str,
+        *,
+        max_retries: int = 2,
+        retry_backoff_s: float = 0.2,
+        max_request_timeout_s: float | None = None,
+    ) -> None:
+        self.backend = backend
+        self.model = model
+        self.max_retries = max_retries
+        self.retry_backoff_s = retry_backoff_s
+        self.max_request_timeout_s = max_request_timeout_s
+
+    # -- public API --------------------------------------------------------
+
+    def run(self, scenario: Scenario, sandbox: Sandbox, run_id: str) -> Trajectory:
+        started_wall = datetime.now(timezone.utc)
+        started = time.perf_counter()
+        messages: list[JSONDict] = [{"role": "system", "content": scenario.system}]
+        tool_records: list[ToolCallRecord] = []
+        turn_records: list[TurnRecord] = []
+        usage = Usage()
+        retry_count = 0
+        llm_latency_ms = 0.0
+        usage_estimated = False
+        final_content: str | None = None
+        stop_reason = "completed"
+        timed_out = False
+        error: str | None = None
+
+        for turn_index, user_message in enumerate(scenario.user_turns):
+            messages.append({"role": "user", "content": user_message})
+            turn_started = time.perf_counter()
+            turn_usage = Usage()
+            turn_call_count = 0
+            assistant_content: str | None = None
+
+            for step in range(scenario.max_steps):
+                remaining = scenario.timeout_s - (time.perf_counter() - started)
+                if remaining <= 0:
+                    timed_out = True
+                    stop_reason = "timeout"
+                    error = f"scenario exceeded {scenario.timeout_s:.1f}s deadline"
+                    break
+                request_timeout = remaining
+                if self.max_request_timeout_s is not None:
+                    request_timeout = min(request_timeout, self.max_request_timeout_s)
+                try:
+                    response, attempts = self._complete(
+                        messages, scenario.tools, request_timeout
+                    )
+                except LLMTimeoutError as exc:
+                    retry_count += self._last_retry_count
+                    timed_out = True
+                    stop_reason = "timeout"
+                    error = str(exc)
+                    break
+                except Exception as exc:
+                    retry_count += self._last_retry_count
+                    stop_reason = "error"
+                    error = f"{type(exc).__name__}: {exc}"
+                    break
+
+                retry_count += attempts
+                usage = usage.merged(response.usage)
+                turn_usage = turn_usage.merged(response.usage)
+                usage_estimated = usage_estimated or response.usage_estimated
+                llm_latency_ms += response.latency_ms
+
+                assistant_message: JSONDict = {
+                    "role": "assistant",
+                    "content": response.content,
+                }
+                if response.tool_calls:
+                    assistant_message["tool_calls"] = [
+                        {
+                            "id": call.id,
+                            "type": "function",
+                            "function": {
+                                "name": call.name,
+                                "arguments": call.arguments,
+                            },
+                        }
+                        for call in response.tool_calls
+                    ]
+                messages.append(assistant_message)
+
+                if not response.tool_calls:
+                    assistant_content = response.content
+                    final_content = response.content
+                    break
+
+                for call in response.tool_calls:
+                    record = sandbox.invoke(call.name, call.arguments)
+                    tool_records.append(
+                        ToolCallRecord(
+                            turn=turn_index,
+                            step=step,
+                            id=call.id,
+                            name=call.name,
+                            raw_arguments=record["raw_arguments"],
+                            arguments=record["arguments"],
+                            parse_error=record["parse_error"],
+                            schema_error=record["schema_error"],
+                            result=record["result"],
+                            is_error=record["is_error"],
+                            latency_ms=record.get("latency_ms", 0.0),
+                        )
+                    )
+                    turn_call_count += 1
+                    messages.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": call.id,
+                            "name": call.name,
+                            "content": record["result"],
+                        }
+                    )
+            else:
+                stop_reason = "step_limit"
+                error = f"step limit ({scenario.max_steps}) reached"
+
+            turn_records.append(
+                TurnRecord(
+                    index=turn_index,
+                    user=user_message,
+                    assistant_content=assistant_content,
+                    tool_calls=turn_call_count,
+                    usage=turn_usage,
+                    latency_ms=(time.perf_counter() - turn_started) * 1000.0,
+                )
+            )
+            if timed_out or stop_reason in {"error", "timeout", "step_limit"}:
+                break
+
+        final_state = sandbox.snapshot()
+        duration_ms = (time.perf_counter() - started) * 1000.0
+        tokens_per_sec = (
+            usage.completion_tokens / (llm_latency_ms / 1000.0) if llm_latency_ms > 0 else 0.0
+        )
+        return Trajectory(
+            task_id=scenario.id,
+            task_name=scenario.name,
+            run_id=run_id,
+            model=self.model,
+            base_url=getattr(self.backend, "base_url", "offline"),
+            profile=getattr(self.backend, "profile", "live"),
+            started_at=started_wall.isoformat(),
+            duration_ms=duration_ms,
+            turns=turn_records,
+            tool_calls=tool_records,
+            messages=messages,
+            usage=usage,
+            usage_estimated=usage_estimated,
+            retry_count=retry_count,
+            llm_latency_ms=llm_latency_ms,
+            tokens_per_sec=tokens_per_sec,
+            final_content=final_content,
+            initial_state_hash=sandbox.initial_state.sha256(),
+            final_state_hash=final_state.sha256(),
+            sandbox_diff=sandbox.diff(),
+            stop_reason=stop_reason,
+            timed_out=timed_out,
+            error=error,
+        )
+
+    # -- internals ---------------------------------------------------------
+
+    _last_retry_count = 0
+
+    def _complete(
+        self,
+        messages: list[JSONDict],
+        tools: list[ToolSpec],
+        request_timeout: float,
+    ) -> tuple[LLMResponse, int]:
+        attempt = 0
+        self._last_retry_count = 0
+        while True:
+            try:
+                response = self.backend.complete(
+                    messages, tools, model=self.model, timeout=request_timeout
+                )
+                self._last_retry_count = attempt
+                return response, attempt
+            except Exception as exc:
+                self._last_retry_count = attempt
+                if attempt >= self.max_retries or not _is_retryable(exc):
+                    if isinstance(exc, (APITimeoutError, TimeoutError)):
+                        raise LLMTimeoutError(
+                            f"model call timed out after {request_timeout:.2f}s"
+                        ) from exc
+                    raise
+                attempt += 1
+                delay = self.retry_backoff_s * (2 ** (attempt - 1))
+                time.sleep(delay)
+
+
+def _is_retryable(exc: Exception) -> bool:
+    if isinstance(exc, (APITimeoutError, APIConnectionError, RateLimitError, TimeoutError)):
+        return True
+    if isinstance(exc, APIStatusError):
+        return exc.status_code >= 500 or exc.status_code == 429
+    return False
+
+
+# ---------------------------------------------------------------------------
+# Suite orchestration
+# ---------------------------------------------------------------------------
+
+
+def run_suite(
+    scenarios: list[Scenario],
+    backend: ChatBackend,
+    model: str,
+    run_id: str,
+    *,
+    store: Any = None,
+    max_retries: int = 2,
+    max_request_timeout_s: float | None = None,
+    min_free_ram_mb: int | None = None,
+    progress: Callable[[Scenario, Trajectory], None] | None = None,
+) -> list[Trajectory]:
+    """Execute scenarios, evaluate them, and optionally persist incrementally.
+
+    Evaluation imports are local to avoid a runner/assertions import cycle.
+    """
+
+    from .assertions import evaluate
+
+    if min_free_ram_mb is not None:
+        from .memory import preflight
+
+        preflight(min_free_ram_mb)
+
+    runner = TrajectoryRunner(
+        backend,
+        model,
+        max_retries=max_retries,
+        max_request_timeout_s=max_request_timeout_s,
+    )
+    trajectories: list[Trajectory] = []
+    for scenario in scenarios:
+        try:
+            with Sandbox(scenario.sandbox, scenario.tools) as sandbox:
+                trajectory = runner.run(scenario, sandbox, run_id)
+                evaluation = evaluate(scenario, trajectory, sandbox)
+                trajectory.passed = evaluation.passed
+                trajectory.failure_mode = (
+                    evaluation.failure_mode.value if evaluation.failure_mode else None
+                )
+                trajectory.failure_detail = evaluation.failure_detail
+                trajectory.assertions = [
+                    result.model_dump(mode="json") for result in evaluation.assertions
+                ]
+        except Exception as exc:  # pragma: no cover - defensive boundary
+            trajectory = Trajectory(
+                task_id=scenario.id,
+                task_name=scenario.name,
+                run_id=run_id,
+                model=model,
+                base_url=getattr(backend, "base_url", "offline"),
+                profile=getattr(backend, "profile", "live"),
+                started_at=datetime.now(timezone.utc).isoformat(),
+                stop_reason="error",
+                error=f"{type(exc).__name__}: {exc}",
+                failure_mode="PREMATURE_STOP",
+                failure_detail=f"runner error: {exc}",
+            )
+        if store is not None:
+            store.add(trajectory)
+        trajectories.append(trajectory)
+        if progress is not None:
+            progress(scenario, trajectory)
+    if store is not None:
+        store.flush()
+    return trajectories
+
+
+__all__ = [
+    "ChatBackend",
+    "LLMResponse",
+    "LLMTimeoutError",
+    "OpenAIBackend",
+    "RawToolCall",
+    "RunnerError",
+    "ToolCallRecord",
+    "Trajectory",
+    "TrajectoryRunner",
+    "TurnRecord",
+    "Usage",
+    "estimate_message_tokens",
+    "estimate_tokens",
+    "run_suite",
+]

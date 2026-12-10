@@ -1,0 +1,63 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="380" viewBox="0 0 1200 380" role="img" aria-labelledby="arch-title arch-desc">
+  <title id="arch-title">toolpath-eval architecture</title>
+  <desc id="arch-desc">Five stage pipeline: scenario loader, deterministic sandbox, OpenAI-compatible local runner, trajectory assertions and failure classifier, and regression diff.</desc>
+
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#475569"/>
+    </marker>
+  </defs>
+
+  <rect width="1200" height="380" fill="#ffffff"/>
+
+  <text x="40" y="48" font-family="Inter, system-ui, -apple-system, Segoe UI, sans-serif" font-size="26" font-weight="700" fill="#0f172a">toolpath-eval architecture</text>
+  <text x="40" y="74" font-family="Inter, system-ui, -apple-system, Segoe UI, sans-serif" font-size="14" fill="#475569">Deterministic trajectory regression for tool-calling agents on local endpoints</text>
+
+  <g font-family="Inter, system-ui, -apple-system, Segoe UI, sans-serif">
+    <rect x="40" y="108" width="200" height="140" rx="10" fill="#f8fafc" stroke="#334155" stroke-width="1.5"/>
+    <text x="56" y="136" font-size="12" fill="#64748b">01</text>
+    <text x="56" y="162" font-size="17" font-weight="600" fill="#0f172a">Scenario loader</text>
+    <text x="56" y="188" font-size="13" fill="#475569">YAML suites</text>
+    <text x="56" y="208" font-size="13" fill="#475569">BFCL v3 and Glaive v2</text>
+    <text x="56" y="228" font-size="13" fill="#475569">streaming adapters</text>
+
+    <rect x="270" y="108" width="200" height="140" rx="10" fill="#f8fafc" stroke="#334155" stroke-width="1.5"/>
+    <text x="286" y="136" font-size="12" fill="#64748b">02</text>
+    <text x="286" y="162" font-size="17" font-weight="600" fill="#0f172a">Deterministic sandbox</text>
+    <text x="286" y="188" font-size="13" fill="#475569">in-memory files</text>
+    <text x="286" y="208" font-size="13" fill="#475569">SQLite and HTTP mocks</text>
+    <text x="286" y="228" font-size="13" fill="#475569">state SHA-256</text>
+
+    <rect x="500" y="108" width="200" height="140" rx="10" fill="#f8fafc" stroke="#334155" stroke-width="1.5"/>
+    <text x="516" y="136" font-size="12" fill="#64748b">03</text>
+    <text x="516" y="162" font-size="17" font-weight="600" fill="#0f172a">Local runner</text>
+    <text x="516" y="188" font-size="13" fill="#475569">OpenAI-compatible</text>
+    <text x="516" y="208" font-size="13" fill="#475569">multi-turn tool calls</text>
+    <text x="516" y="228" font-size="13" fill="#475569">latency, tokens, retries</text>
+
+    <rect x="730" y="108" width="200" height="140" rx="10" fill="#f8fafc" stroke="#334155" stroke-width="1.5"/>
+    <text x="746" y="136" font-size="12" fill="#64748b">04</text>
+    <text x="746" y="162" font-size="17" font-weight="600" fill="#0f172a">Assertions</text>
+    <text x="746" y="188" font-size="13" fill="#475569">deterministic checks</text>
+    <text x="746" y="208" font-size="13" fill="#475569">failure classifier</text>
+    <text x="746" y="228" font-size="13" fill="#475569">6 taxonomy modes</text>
+
+    <rect x="960" y="108" width="200" height="140" rx="10" fill="#f8fafc" stroke="#334155" stroke-width="1.5"/>
+    <text x="976" y="136" font-size="12" fill="#64748b">05</text>
+    <text x="976" y="162" font-size="17" font-weight="600" fill="#0f172a">Regression diff</text>
+    <text x="976" y="188" font-size="13" fill="#475569">Markdown PR table</text>
+    <text x="976" y="208" font-size="13" fill="#475569">pass rate, p95, tokens</text>
+    <text x="976" y="228" font-size="13" fill="#475569">failure-mode deltas</text>
+
+    <line x1="240" y1="178" x2="262" y2="178" stroke="#475569" stroke-width="1.5" marker-end="url(#arrow)"/>
+    <line x1="470" y1="178" x2="492" y2="178" stroke="#475569" stroke-width="1.5" marker-end="url(#arrow)"/>
+    <line x1="700" y1="178" x2="722" y2="178" stroke="#475569" stroke-width="1.5" marker-end="url(#arrow)"/>
+    <line x1="930" y1="178" x2="952" y2="178" stroke="#475569" stroke-width="1.5" marker-end="url(#arrow)"/>
+  </g>
+
+  <rect x="40" y="280" width="1120" height="62" rx="8" fill="#f1f5f9" stroke="#e2e8f0"/>
+  <g font-family="Inter, system-ui, -apple-system, Segoe UI, sans-serif" font-size="13" fill="#334155">
+    <text x="56" y="305">Offline path: bundled suite plus scripted mock model. Live path: Ollama, MLX, llama.cpp, or vLLM at http://localhost:PORT/v1.</text>
+    <text x="56" y="326">No paid API keys. No network in offline mode. Trajectories persist to SQLite in bounded batches with gc between flushes.</text>
+  </g>
+</svg>

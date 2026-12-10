@@ -1,0 +1,30 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+build/
+dist/
+.venv/
+venv/
+
+# Tooling
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+.mypy_cache/
+
+# Local artifacts
+*.sqlite
+*.sqlite3
+*.sqlite3-shm
+*.sqlite3-wal
+run*.json
+toolpath_runs.sqlite3
+.env
+
+# OS / editors
+.DS_Store
+.idea/
+.vscode/
