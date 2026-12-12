@@ -5,7 +5,7 @@
   "suite": {
     "id": "core-ops",
     "name": "Core operations",
-    "source": "/Users/varada/Projects/toolpath-eval/scenarios/core_ops.yaml",
+    "source": "core_ops.yaml",
     "scenarios": 15
   },
   "environment": {

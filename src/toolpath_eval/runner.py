@@ -26,7 +26,7 @@ from openai import (
     OpenAI,
     RateLimitError,
 )
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from .loaders import Scenario
 from .memory import (
@@ -37,6 +37,7 @@ from .memory import (
     preflight,
 )
 from .sandbox import Sandbox, SandboxDiff, ToolSpec
+from .sanitize import sanitize_base_url, sanitize_nested, sanitize_text
 
 JSONDict = dict[str, Any]
 
@@ -311,6 +312,42 @@ class Trajectory(BaseModel):
     failure_detail: str | None = None
     assertions: list[JSONDict] = Field(default_factory=list)
 
+    @field_validator("base_url", mode="before")
+    @classmethod
+    def _sanitize_base_url(cls, value: Any) -> str:
+        return sanitize_base_url(value)
+
+    @model_validator(mode="after")
+    def _sanitize_payload(self) -> Trajectory:
+        self.task_name = sanitize_text(self.task_name) or ""
+        self.messages = sanitize_nested(self.messages)
+        for call in self.tool_calls:
+            call.raw_arguments = sanitize_text(call.raw_arguments) or "{}"
+            call.arguments = sanitize_nested(call.arguments)
+            call.result = sanitize_text(call.result) or ""
+            call.parse_error = sanitize_text(call.parse_error)
+            call.schema_error = sanitize_text(call.schema_error)
+        for turn in self.turns:
+            turn.user = sanitize_text(turn.user) or ""
+            turn.assistant_content = sanitize_text(turn.assistant_content)
+        self.final_content = sanitize_text(self.final_content)
+        self.failure_detail = sanitize_text(self.failure_detail)
+        self.error = sanitize_text(self.error)
+        self.assertions = sanitize_nested(self.assertions)
+        self.sandbox_diff.files_added = sanitize_nested(
+            self.sandbox_diff.files_added
+        )
+        self.sandbox_diff.files_changed = sanitize_nested(
+            self.sandbox_diff.files_changed
+        )
+        self.sandbox_diff.files_removed = sanitize_nested(
+            self.sandbox_diff.files_removed
+        )
+        self.sandbox_diff.sqlite_changed = sanitize_nested(
+            self.sandbox_diff.sqlite_changed
+        )
+        return self
+
     @property
     def tool_sequence(self) -> list[str]:
         return [call.name for call in self.tool_calls]
@@ -497,7 +534,7 @@ class TrajectoryRunner:
             task_name=scenario.name,
             run_id=run_id,
             model=self.model,
-            base_url=getattr(self.backend, "base_url", "offline"),
+            base_url=sanitize_base_url(getattr(self.backend, "base_url", "offline")),
             profile=getattr(self.backend, "profile", "live"),
             started_at=started_wall.isoformat(),
             duration_ms=duration_ms,
@@ -657,7 +694,7 @@ def run_suite_with_status(
                 task_name=scenario.name,
                 run_id=run_id,
                 model=model,
-                base_url=getattr(backend, "base_url", "offline"),
+                base_url=sanitize_base_url(getattr(backend, "base_url", "offline")),
                 profile=getattr(backend, "profile", "live"),
                 started_at=datetime.now(timezone.utc).isoformat(),
                 stop_reason="error",

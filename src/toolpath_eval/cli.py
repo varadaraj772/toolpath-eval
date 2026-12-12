@@ -12,7 +12,13 @@ from pathlib import Path
 
 from . import __version__
 from .assertions import FAILURE_MODE_ORDER
-from .loaders import LoaderError, Suite, load_dataset_suite, load_suite
+from .loaders import (
+    LoaderError,
+    Suite,
+    load_dataset_suite,
+    load_packaged_suite,
+    load_suite,
+)
 from .memory import (
     DEFAULT_MAX_SWAP_GROWTH_MB,
     DEFAULT_MAX_SWAP_PERCENT,
@@ -26,6 +32,7 @@ from .memory import (
 )
 from .mockllm import DEFAULT_FAULT_MAP, ScriptedBackend
 from .reporter import (
+    compatibility_issues,
     inspect_trajectory,
     load_report,
     markdown_diff,
@@ -34,6 +41,7 @@ from .reporter import (
     verdict,
 )
 from .runner import OpenAIBackend, run_suite_with_status
+from .sanitize import sanitize_suite_reference
 
 DEFAULT_SUITE = "scenarios/core_ops.yaml"
 EXIT_ABORTED = 3
@@ -163,10 +171,13 @@ def _resolve_suite(args: argparse.Namespace) -> Suite:
         path = args.suite
         if path is None:
             candidate = Path(DEFAULT_SUITE)
-            if not candidate.exists():
-                candidate = Path(__file__).resolve().parents[2] / DEFAULT_SUITE
-            path = candidate
-        suite = load_suite(path)
+            suite = (
+                load_suite(candidate)
+                if candidate.exists()
+                else load_packaged_suite()
+            )
+        else:
+            suite = load_suite(path)
         if args.limit is not None:
             suite = suite.model_copy(update={"scenarios": suite.scenarios[: args.limit]})
     if not suite.scenarios:
@@ -236,7 +247,13 @@ def cmd_run(args: argparse.Namespace) -> int:
                 run_id=run_id,
                 model=model,
                 suite_id=suite.suite_id,
-                config={"suite": suite.source or suite.suite_id, "profile": profile},
+                config={
+                    "suite": sanitize_suite_reference(
+                        suite.source or suite.suite_id, suite.suite_id
+                    ),
+                    "suite_id": suite.suite_id,
+                    "profile": profile,
+                },
             )
         )
 
@@ -283,6 +300,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         profile=profile,
         config={
             "suite": suite.source or suite.suite_id,
+            "suite_id": suite.suite_id,
             "offline": args.offline,
             "fault_profile": args.fault_profile,
             "max_retries": max_retries,
@@ -339,6 +357,11 @@ def cmd_run(args: argparse.Namespace) -> int:
 def cmd_diff(args: argparse.Namespace) -> int:
     baseline = load_report(args.baseline)
     candidate = load_report(args.candidate)
+    issues = compatibility_issues(baseline, candidate)
+    if issues:
+        print("incompatible reports:", file=sys.stderr)
+        for issue in issues:
+            print(f"  {issue}", file=sys.stderr)
     if baseline.aborted:
         print(
             f"baseline run aborted: {baseline.abort_reason or 'memory guard'}",

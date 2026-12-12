@@ -2,15 +2,19 @@ from __future__ import annotations
 
 import sys
 import types
+from importlib.resources import files
+from pathlib import Path
 
 import pytest
 
 from toolpath_eval.loaders import (
     BFCL_REPO,
     GLAIVE_REPO,
+    PACKAGED_SUITE_SOURCE,
     LoaderError,
     load_bfcl,
     load_glaive,
+    load_packaged_suite,
     load_suite,
     scenario_from_bfcl,
     scenario_from_glaive,
@@ -27,6 +31,17 @@ def test_core_suite_loads_fifteen_scenarios(suite):
     assert len(by_id["api-retry-recovery"].mock_turns) == 2
     assert by_id["api-retry-recovery"].sandbox.http_routes[0].responses[0].status == 500
     assert by_id["cfg-disable-debug"].expect.state is not None
+
+
+def test_packaged_suite_matches_repository_copy():
+    repository = Path(__file__).resolve().parents[1] / "scenarios" / "core_ops.yaml"
+    packaged = files("toolpath_eval").joinpath("scenarios/core_ops.yaml")
+    assert packaged.read_bytes() == repository.read_bytes()
+
+    suite = load_packaged_suite()
+    assert suite.suite_id == "core-ops"
+    assert len(suite.scenarios) == 15
+    assert suite.source == PACKAGED_SUITE_SOURCE
 
 
 def test_suite_rejects_duplicate_ids(tmp_path):

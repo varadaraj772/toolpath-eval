@@ -8,7 +8,14 @@ import pytest
 from toolpath_eval import cli
 from toolpath_eval.assertions import FailureMode
 from toolpath_eval.mockllm import DEFAULT_FAULT_MAP, ScriptedBackend, SuiteResponder
-from toolpath_eval.reporter import load_report, save_report, summarize
+from toolpath_eval.reporter import (
+    compatibility_issues,
+    load_report,
+    markdown_diff,
+    save_report,
+    summarize,
+    verdict,
+)
 from toolpath_eval.runner import run_suite
 
 
@@ -63,7 +70,9 @@ def test_diff_markdown_and_exit_codes(report_paths, capsys):
     assert "Pass rate" in output
     assert "p95 latency" in output
     assert "Tokens / task" in output
-    assert "REGRESSION" in output
+    assert "INCONCLUSIVE (incompatible reports)" in output
+    assert "Compatibility:** INCONCLUSIVE" in output
+    assert "REGRESSION" not in output
     assert "SANDBOX_STATE_MISMATCH" in output
     assert "SCHEMA_VALIDATION_ERROR" in output
     assert "WRONG_TOOL_SELECTED" in output
@@ -71,12 +80,143 @@ def test_diff_markdown_and_exit_codes(report_paths, capsys):
     code = cli.main(
         ["diff", str(baseline_path), str(degraded_path), "--fail-on-regression"]
     )
-    assert code == 1
+    assert code == 0
 
     code = cli.main(["diff", str(baseline_path), str(baseline_path)])
     output = capsys.readouterr().out
     assert code == 0
     assert "UNCHANGED" in output
+
+
+def test_compatible_reports_still_report_regressions(tmp_path, suite, capsys):
+    selected = [suite.scenarios[0], suite.scenarios[1]]
+    config = {"limit": 2}
+    baseline = summarize(
+        run_suite(selected, ScriptedBackend(suite), "mock", "compat-baseline"),
+        run_id="compat-baseline",
+        suite_id=suite.suite_id,
+        model="mock",
+        profile="offline",
+        config=config,
+    )
+    candidate = summarize(
+        run_suite(
+            selected,
+            ScriptedBackend(suite, faults={"cfg-disable-debug": "state"}),
+            "mock",
+            "compat-candidate",
+        ),
+        run_id="compat-candidate",
+        suite_id=suite.suite_id,
+        model="mock",
+        profile="offline",
+        config=config,
+    )
+    baseline_path = save_report(baseline, tmp_path / "compat-baseline.json")
+    candidate_path = save_report(candidate, tmp_path / "compat-candidate.json")
+
+    assert compatibility_issues(baseline, candidate) == []
+    code = cli.main(["diff", str(baseline_path), str(candidate_path)])
+    output = capsys.readouterr().out
+    assert code == 0
+    assert "REGRESSION" in output
+
+    code = cli.main(
+        ["diff", str(baseline_path), str(candidate_path), "--fail-on-regression"]
+    )
+    assert code == 1
+
+
+@pytest.mark.parametrize(
+    "field,value,reason",
+    [
+        ("suite_id", "other-suite", "suite mismatch"),
+        ("model", "other-model", "model mismatch"),
+    ],
+)
+def test_report_identity_mismatch_is_inconclusive(
+    report_paths, field, value, reason
+):
+    baseline, _, _, _ = report_paths
+    candidate = baseline.model_copy(update={field: value})
+    issues = compatibility_issues(baseline, candidate)
+    assert any(reason in issue for issue in issues)
+    assert verdict(baseline, candidate).startswith("INCONCLUSIVE")
+
+
+def test_report_config_mismatch_is_inconclusive(report_paths):
+    baseline, _, _, _ = report_paths
+    candidate = baseline.model_copy(
+        update={"config": {**baseline.config, "limit": 1}}
+    )
+    issues = compatibility_issues(baseline, candidate)
+    assert any("config.limit" in issue for issue in issues)
+    assert verdict(baseline, candidate) == "INCONCLUSIVE (incompatible reports)"
+
+
+def test_unknown_custom_config_is_inconclusive(report_paths):
+    baseline, _, _, _ = report_paths
+    base = baseline.model_copy(
+        update={"config": {**baseline.config, "custom_eval": "A"}}
+    )
+    candidate = baseline.model_copy(
+        update={"config": {**baseline.config, "custom_eval": "B"}}
+    )
+    issues = compatibility_issues(base, candidate)
+    assert any("config.custom_eval" in issue for issue in issues)
+    assert verdict(base, candidate) == "INCONCLUSIVE (incompatible reports)"
+
+
+def test_nested_custom_config_is_inconclusive(report_paths):
+    baseline, _, _, _ = report_paths
+    base = baseline.model_copy(
+        update={"config": {**baseline.config, "custom": {"temperature": 0.1}}}
+    )
+    candidate = baseline.model_copy(
+        update={"config": {**baseline.config, "custom": {"temperature": 0.2}}}
+    )
+    issues = compatibility_issues(base, candidate)
+    assert any("config.custom" in issue for issue in issues)
+    assert verdict(base, candidate) == "INCONCLUSIVE (incompatible reports)"
+
+
+def test_same_custom_config_remains_comparable(report_paths):
+    baseline, _, _, _ = report_paths
+    config = {**baseline.config, "custom": {"temperature": 0.1}}
+    base = baseline.model_copy(update={"config": config})
+    candidate = baseline.model_copy(update={"config": config})
+    assert compatibility_issues(base, candidate) == []
+    assert verdict(base, candidate) == "UNCHANGED"
+
+
+def test_missing_config_fields_are_inconclusive(report_paths):
+    baseline, _, _, _ = report_paths
+    base = baseline.model_copy(
+        update={"config": {**baseline.config, "limit": 1}}
+    )
+    candidate = baseline.model_copy(update={"config": {}})
+    issues = compatibility_issues(base, candidate)
+    assert issues
+    assert verdict(base, candidate) == "INCONCLUSIVE (incompatible reports)"
+
+
+def test_benchmark_opt_out_is_isolated_from_cli(
+    report_paths, tmp_path, capsys
+):
+    baseline, _, _, _ = report_paths
+    other = baseline.model_copy(update={"model": "other-model"})
+    opt_out = markdown_diff(
+        baseline, other, enforce_compatibility=False
+    )
+    assert "INCONCLUSIVE (incompatible reports)" not in opt_out
+    assert verdict(baseline, other).startswith("INCONCLUSIVE")
+
+    base_path = save_report(baseline, tmp_path / "base.json")
+    other_path = save_report(other, tmp_path / "other.json")
+    code = cli.main(["diff", str(base_path), str(other_path)])
+    output = capsys.readouterr().out
+    assert code == 0
+    assert "INCONCLUSIVE (incompatible reports)" in output
 
 
 def test_diff_writes_markdown_file(report_paths, tmp_path, capsys):
@@ -118,6 +258,8 @@ def test_cli_run_against_mock_openai_server(
             "--quiet",
             "--min-free-ram-mb",
             "0",
+            "--max-swap-percent",
+            "100",
         ]
     )
     assert code == 0

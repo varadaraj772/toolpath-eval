@@ -54,6 +54,7 @@ from toolpath_eval.runner import (  # noqa: E402
     run_suite,
     run_suite_with_status,
 )
+from toolpath_eval.sanitize import sanitize_suite_reference  # noqa: E402
 
 SUITE_PATH = ROOT / "scenarios" / "core_ops.yaml"
 DEFAULT_OUT = ROOT / "benchmarks" / "results.json"
@@ -158,7 +159,9 @@ def run_offline(args: argparse.Namespace) -> dict:
 
     diff_markdown = None
     if "baseline" in runs and "degraded" in runs:
-        diff_markdown = markdown_diff(runs["baseline"], runs["degraded"])
+        diff_markdown = markdown_diff(
+            runs["baseline"], runs["degraded"], enforce_compatibility=False
+        )
         print(diff_markdown)
 
     result = {
@@ -168,7 +171,9 @@ def run_offline(args: argparse.Namespace) -> dict:
         "suite": {
             "id": suite.suite_id,
             "name": suite.name,
-            "source": str(Path(args.suite).resolve()),
+            "source": sanitize_suite_reference(
+                suite.source or args.suite, suite.suite_id
+            ),
             "scenarios": len(suite.scenarios),
         },
         "environment": {
@@ -280,7 +285,9 @@ def run_live(args: argparse.Namespace) -> dict:
         "suite": {
             "id": suite.suite_id,
             "name": suite.name,
-            "source": str(Path(args.suite).resolve()),
+            "source": sanitize_suite_reference(
+                suite.source or args.suite, suite.suite_id
+            ),
             "scenarios": len(scenarios),
         },
         "environment": {

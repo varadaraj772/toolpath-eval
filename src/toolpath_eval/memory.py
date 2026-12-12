@@ -25,7 +25,9 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import psutil
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+from .sanitize import sanitize_nested
 
 if TYPE_CHECKING:
     from .runner import Trajectory
@@ -255,6 +257,11 @@ class RunSummary(BaseModel):
         default_factory=lambda: datetime.now(timezone.utc).isoformat()
     )
     config: dict[str, Any] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def _sanitize_config(self) -> RunSummary:
+        self.config = sanitize_nested(self.config)
+        return self
 
 
 class BoundedTrajectoryStore:

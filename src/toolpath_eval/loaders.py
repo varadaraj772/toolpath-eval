@@ -16,6 +16,7 @@ import ast
 import json
 import re
 from collections.abc import Iterator
+from importlib.resources import as_file, files
 from pathlib import Path
 from typing import Any, Literal
 
@@ -81,6 +82,7 @@ BFCL_ANSWER_SPLITS = frozenset(
 )
 GLAIVE_REPO = "glaiveai/glaive-function-calling-v2"
 GLAIVE_FILE = "glaive-function-calling-v2.json"
+PACKAGED_SUITE_SOURCE = "package:toolpath_eval/scenarios/core_ops.yaml"
 
 
 class LoaderError(RuntimeError):
@@ -445,6 +447,25 @@ def scenario_from_bfcl(
     )
 
 
+def load_packaged_suite() -> Suite:
+    """Load the bundled core suite from package data.
+
+    This is the fallback used by the installed CLI when no repository checkout is
+    available. The returned source is a stable package identifier, not a temp path.
+    """
+
+    resource = files("toolpath_eval").joinpath("scenarios/core_ops.yaml")
+    try:
+        with as_file(resource) as path:
+            suite = load_suite(path)
+    except (FileNotFoundError, ModuleNotFoundError) as exc:
+        raise LoaderError(
+            "packaged scenarios/core_ops.yaml is missing from the installation"
+        ) from exc
+    suite.source = PACKAGED_SUITE_SOURCE
+    return suite
+
+
 def _iter_dataset(
     repo: str,
     data_files: str,
@@ -759,6 +780,7 @@ __all__ = [
     "load_bfcl",
     "load_dataset_suite",
     "load_glaive",
+    "load_packaged_suite",
     "load_suite",
     "scenario_from_bfcl",
     "scenario_from_glaive",

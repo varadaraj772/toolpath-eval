@@ -42,8 +42,13 @@ that can be attached to a pull request.
 - Streaming adapters for BFCL v3 and Glaive Function Calling v2.
 - 15 bundled coding and operations scenarios that need zero downloads.
 - CLI commands: `run`, `diff`, `inspect`, `publish`.
+- Report sanitization for endpoint credentials, query strings, fragments, and absolute
+  suite paths.
+- Compatibility checks that reject suite, model, profile, scope, and configuration
+  mismatches before reporting a regression verdict.
 - Offline benchmark with a real local OpenAI-compatible HTTP server and deterministic
   fault injection.
+- Package-data bundled `core_ops.yaml` for installed CLI use outside a checkout.
 
 ## Install
 
@@ -58,6 +63,10 @@ python3 -m venv .venv
 
 Runtime dependencies: `pydantic`, `openai`, `datasets`, `huggingface-hub`, `psutil`,
 and `pyyaml`. SQLite is part of the Python standard library.
+
+Built wheels and sdists include `scenarios/core_ops.yaml` as package data. The installed
+CLI resolves it through `importlib.resources`, so `toolpath-eval run --offline` works
+outside a repository checkout.
 
 ## Quick start: zero downloads
 
@@ -179,9 +188,12 @@ toolpath-eval diff run_a.json run_b.json --out regression.md --fail-on-regressio
 
 The Markdown output compares pass rate, p95 latency, tokens per task, retries, and each
 failure mode. It also lists task-level regressions and fixes. `--fail-on-regression`
-returns exit code 1 when the verdict starts with `REGRESSION`. If either report was
-aborted, the status lines include the abort reason and the verdict is
-`INCONCLUSIVE (aborted run)`. Internal harness errors produce
+returns exit code 1 when the verdict starts with `REGRESSION`.
+
+Reports are compared only when their suite identity, model identity, profile, scenario
+count, and evaluation configuration match. Incompatible reports produce
+`INCONCLUSIVE (incompatible reports)` with the specific mismatch reasons. Aborted runs
+produce `INCONCLUSIVE (aborted run)`, and internal harness errors produce
 `INCONCLUSIVE (internal error)`.
 
 ### `inspect`
@@ -495,6 +507,10 @@ Run reports add pass rate, p50/p95/mean latency, tokens per task, failure counts
 environment versions, suite metadata, and memory guard status (`aborted`,
 `abort_reason`, and guard stats).
 
+Persisted reports sanitize endpoint identifiers before writing. URL credentials, query
+strings, fragments, token-like path segments, and absolute local suite paths are
+removed. Scheme, host, port, path, suite id, and a safe suite basename are retained.
+
 ## Verification
 
 ```bash
@@ -508,7 +524,7 @@ Observed in this build:
 
 - `ruff check`: all checks passed.
 - `pip check`: no broken requirements.
-- `pytest`: 51 passed in about 1.3 seconds on Python 3.12.13.
+- `pytest`: 60 passed in about 1.4 seconds on Python 3.12.13.
 - Offline benchmark: 30 trajectories in about 1.0 second, results saved to
   `benchmarks/results.json`.
 
@@ -522,6 +538,7 @@ timeout.
 ```text
 toolpath-eval/
 ├── pyproject.toml
+├── MANIFEST.in
 ├── README.md
 ├── LICENSE
 ├── .gitignore
@@ -539,7 +556,10 @@ toolpath-eval/
 │   ├── mockllm.py
 │   ├── reporter.py
 │   ├── runner.py
-│   └── sandbox.py
+│   ├── sanitize.py
+│   ├── sandbox.py
+│   └── scenarios/
+│       └── core_ops.yaml
 ├── benchmarks/
 │   ├── run_local_eval.py
 │   └── results.json
@@ -550,6 +570,7 @@ toolpath-eval/
     ├── test_loaders.py
     ├── test_memory_guard.py
     ├── test_memory_leaks.py
+    ├── test_sanitize.py
     └── test_sandbox.py
 ```
 

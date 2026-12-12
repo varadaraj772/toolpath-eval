@@ -21,7 +21,7 @@ from .assertions import (
     assert_tool_called,
     evaluate,
 )
-from .loaders import Scenario, Suite, load_suite
+from .loaders import Scenario, Suite, load_packaged_suite, load_suite
 from .memory import (
     MemoryGuard,
     MemoryGuardConfig,
@@ -37,6 +37,12 @@ from .runner import (
     run_suite_with_status,
 )
 from .sandbox import Sandbox, SandboxConfig, SandboxState, ToolSpec
+from .sanitize import (
+    sanitize_base_url,
+    sanitize_nested,
+    sanitize_suite_reference,
+    sanitize_text,
+)
 
 __all__ = [
     "AssertionResult",
@@ -65,6 +71,11 @@ __all__ = [
     "assert_state_matches",
     "assert_tool_called",
     "evaluate",
+    "load_packaged_suite",
     "load_suite",
     "run_suite_with_status",
+    "sanitize_base_url",
+    "sanitize_nested",
+    "sanitize_suite_reference",
+    "sanitize_text",
 ]

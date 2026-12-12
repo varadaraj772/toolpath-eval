@@ -11,13 +11,24 @@ from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    field_validator,
+    model_validator,
+)
 
 from .assertions import (
     FAILURE_MODE_DESCRIPTIONS,
     FAILURE_MODE_ORDER,
 )
 from .runner import Trajectory
+from .sanitize import (
+    sanitize_base_url,
+    sanitize_nested,
+    sanitize_text,
+)
 
 JSONDict = dict[str, Any]
 
@@ -64,6 +75,21 @@ class RunReport(BaseModel):
     abort_reason: str | None = None
     internal_error: str | None = None
     guard: JSONDict | None = None
+
+    @field_validator("base_url", mode="before")
+    @classmethod
+    def _sanitize_base_url(cls, value: Any) -> str:
+        return sanitize_base_url(value)
+
+    @model_validator(mode="after")
+    def _sanitize_config(self) -> RunReport:
+        self.suite_name = sanitize_text(self.suite_name) or ""
+        self.config = sanitize_nested(self.config)
+        self.environment = sanitize_nested(self.environment)
+        self.guard = sanitize_nested(self.guard)
+        self.abort_reason = sanitize_text(self.abort_reason)
+        self.internal_error = sanitize_text(self.internal_error)
+        return self
 
     @property
     def failure_count(self) -> int:
@@ -148,12 +174,16 @@ def summarize(
         default=begin,
     )
 
+    for trajectory in trajectories:
+        trajectory.base_url = sanitize_base_url(trajectory.base_url)
+    safe_config = sanitize_nested(config or {})
+
     return RunReport(
         run_id=run_id,
         suite_id=suite_id,
         suite_name=suite_name,
         model=model,
-        base_url=base_url,
+        base_url=sanitize_base_url(base_url),
         profile=profile,
         started_at=begin.isoformat(),
         finished_at=end.isoformat(),
@@ -177,7 +207,7 @@ def summarize(
             "mean_llm_latency_ms": (
                 round(sum(latencies) / total, 2) if total else 0.0
             ),
-            **(config or {}),
+            **safe_config,
         },
         environment=environment_snapshot(),
         aborted=aborted,
@@ -207,11 +237,79 @@ def _format_pct_delta(baseline: float, candidate: float) -> str:
     return f"{delta:+.1f}%"
 
 
-def verdict(baseline: RunReport, candidate: RunReport) -> str:
+_NON_EVALUATION_CONFIG_KEYS = frozenset(
+    {
+        "mean_llm_latency_ms",
+        "suite",
+        "suite_id",
+        "suite_source",
+    }
+)
+_MISSING = object()
+
+
+def _render_compat_value(value: Any, limit: int = 80) -> str:
+    if value is _MISSING:
+        return "<missing>"
+    rendered = repr(value)
+    return rendered if len(rendered) <= limit else rendered[: limit - 3] + "..."
+
+
+def compatibility_issues(
+    baseline: RunReport,
+    candidate: RunReport,
+) -> list[str]:
+    """Return reasons why two reports should not be compared directly.
+
+    Every configuration key is evaluation-relevant unless it is explicitly
+    classified as non-evaluation metadata. This means unknown and custom keys
+    are compared by default.
+    """
+
+    issues: list[str] = []
+    if baseline.suite_id != candidate.suite_id:
+        issues.append(
+            f"suite mismatch: {baseline.suite_id!r} vs {candidate.suite_id!r}"
+        )
+    if baseline.model != candidate.model:
+        issues.append(
+            f"model mismatch: {baseline.model!r} vs {candidate.model!r}"
+        )
+    if baseline.profile != candidate.profile:
+        issues.append(
+            f"profile mismatch: {baseline.profile!r} vs {candidate.profile!r}"
+        )
+    if baseline.total != candidate.total:
+        issues.append(
+            f"scenario count mismatch: {baseline.total} vs {candidate.total}"
+        )
+    keys = sorted(
+        (set(baseline.config) | set(candidate.config))
+        - _NON_EVALUATION_CONFIG_KEYS
+    )
+    for key in keys:
+        before = baseline.config.get(key, _MISSING)
+        after = candidate.config.get(key, _MISSING)
+        if before != after:
+            issues.append(
+                f"config.{key} mismatch: {_render_compat_value(before)} vs "
+                f"{_render_compat_value(after)}"
+            )
+    return issues
+
+
+def verdict(
+    baseline: RunReport,
+    candidate: RunReport,
+    *,
+    enforce_compatibility: bool = True,
+) -> str:
     if baseline.aborted or candidate.aborted:
         return "INCONCLUSIVE (aborted run)"
     if baseline.internal_error or candidate.internal_error:
         return "INCONCLUSIVE (internal error)"
+    if enforce_compatibility and compatibility_issues(baseline, candidate):
+        return "INCONCLUSIVE (incompatible reports)"
     pass_delta = candidate.pass_rate - baseline.pass_rate
     if pass_delta < 0:
         return "REGRESSION"
@@ -231,9 +329,15 @@ def markdown_diff(
     candidate: RunReport,
     *,
     title: str = "Toolpath regression report",
+    enforce_compatibility: bool = True,
 ) -> str:
     pass_delta = candidate.pass_rate - baseline.pass_rate
-    result = verdict(baseline, candidate)
+    issues = (
+        compatibility_issues(baseline, candidate) if enforce_compatibility else []
+    )
+    result = verdict(
+        baseline, candidate, enforce_compatibility=enforce_compatibility
+    )
     lines: list[str] = [
         f"## {title}",
         "",
@@ -244,6 +348,14 @@ def markdown_diff(
         f"**Verdict:** {result}",
         "",
     ]
+    if issues:
+        lines.extend(
+            [
+                "**Compatibility:** INCONCLUSIVE",
+                *[f"- {issue}" for issue in issues],
+                "",
+            ]
+        )
     if baseline.aborted:
         lines.insert(
             -1,
@@ -463,6 +575,7 @@ def load_report(path: str | Path) -> RunReport:
 
 __all__ = [
     "RunReport",
+    "compatibility_issues",
     "environment_snapshot",
     "failure_taxonomy_table",
     "inspect_trajectory",
