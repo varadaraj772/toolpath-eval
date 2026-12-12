@@ -14,6 +14,7 @@ import json
 import math
 import os
 import time
+import warnings
 from collections.abc import Callable
 from datetime import datetime, timezone
 from typing import Any, Protocol
@@ -46,6 +47,14 @@ class RunnerError(RuntimeError):
 
 class LLMTimeoutError(RunnerError):
     """Raised when the model call exceeds the scenario deadline."""
+
+
+class RunAbortedWarning(RuntimeWarning):
+    """Warns that a compatibility run_suite call returned partial results."""
+
+
+class RunInternalErrorWarning(RuntimeWarning):
+    """Warns that a run_suite call stopped on an internal harness error."""
 
 
 # ---------------------------------------------------------------------------
@@ -319,6 +328,7 @@ class SuiteRunStatus(BaseModel):
     trajectories: list[Trajectory] = Field(default_factory=list)
     aborted: bool = False
     abort_reason: str | None = None
+    internal_error: str | None = None
     guard: MemoryGuardStats | None = None
 
     @property
@@ -572,6 +582,7 @@ def run_suite_with_status(
     memory_guard: MemoryGuard | None = None,
     guard_config: MemoryGuardConfig | None = None,
     auto_guard_live: bool = True,
+    strict_errors: bool = True,
 ) -> SuiteRunStatus:
     """Execute scenarios and return trajectories plus a clean abort status.
 
@@ -579,6 +590,11 @@ def run_suite_with_status(
     one is supplied. The guard is checked before every scenario, between scenarios, and
     before and after every model call by ``TrajectoryRunner``. On an abort, completed
     trajectories are already in the store and the store is flushed before returning.
+
+    With ``strict_errors=True`` (the default), unexpected exceptions from the sandbox or
+    evaluator stop the suite and are returned as ``internal_error`` instead of being
+    recorded as a fake agent failure. Model and endpoint failures are handled inside
+    ``TrajectoryRunner`` and still produce normal failed trajectories.
 
     Evaluation imports are local to avoid a runner/assertions import cycle.
     """
@@ -606,6 +622,7 @@ def run_suite_with_status(
     trajectories: list[Trajectory] = []
     aborted = False
     abort_reason: str | None = None
+    internal_error: str | None = None
 
     for index, scenario in enumerate(scenarios):
         if guard is not None:
@@ -631,6 +648,10 @@ def run_suite_with_status(
             abort_reason = str(exc)
             break
         except Exception as exc:  # pragma: no cover - defensive boundary
+            message = f"{type(exc).__name__}: {exc}"
+            if strict_errors:
+                internal_error = message
+                break
             trajectory = Trajectory(
                 task_id=scenario.id,
                 task_name=scenario.name,
@@ -640,9 +661,9 @@ def run_suite_with_status(
                 profile=getattr(backend, "profile", "live"),
                 started_at=datetime.now(timezone.utc).isoformat(),
                 stop_reason="error",
-                error=f"{type(exc).__name__}: {exc}",
+                error=message,
                 failure_mode="PREMATURE_STOP",
-                failure_detail=f"runner error: {exc}",
+                failure_detail=f"runner error: {message}",
             )
         if store is not None:
             store.add(trajectory)
@@ -662,6 +683,7 @@ def run_suite_with_status(
         trajectories=trajectories,
         aborted=aborted,
         abort_reason=abort_reason,
+        internal_error=internal_error,
         guard=guard.stats() if guard is not None else None,
     )
 
@@ -680,10 +702,16 @@ def run_suite(
     memory_guard: MemoryGuard | None = None,
     guard_config: MemoryGuardConfig | None = None,
     auto_guard_live: bool = True,
+    strict_errors: bool = True,
 ) -> list[Trajectory]:
-    """Backward-compatible list-returning wrapper around run_suite_with_status."""
+    """Backward-compatible list-returning wrapper around run_suite_with_status.
 
-    return run_suite_with_status(
+    If the run aborts or hits an internal error, a warning is emitted so callers do not
+    silently treat a partial list as a complete run. Use ``run_suite_with_status`` when
+    the abort status or guard statistics are needed.
+    """
+
+    status = run_suite_with_status(
         scenarios,
         backend,
         model,
@@ -696,7 +724,24 @@ def run_suite(
         memory_guard=memory_guard,
         guard_config=guard_config,
         auto_guard_live=auto_guard_live,
-    ).trajectories
+        strict_errors=strict_errors,
+    )
+    if status.aborted:
+        warnings.warn(
+            f"run aborted after {status.completed}/{len(scenarios)} scenarios: "
+            f"{status.abort_reason}. Returning partial trajectories.",
+            RunAbortedWarning,
+            stacklevel=2,
+        )
+    if status.internal_error:
+        warnings.warn(
+            f"run stopped on an internal error after {status.completed}/"
+            f"{len(scenarios)} scenarios: {status.internal_error}. "
+            "Returning partial trajectories.",
+            RunInternalErrorWarning,
+            stacklevel=2,
+        )
+    return status.trajectories
 
 
 __all__ = [
@@ -706,6 +751,8 @@ __all__ = [
     "OpenAIBackend",
     "RawToolCall",
     "RunnerError",
+    "RunAbortedWarning",
+    "RunInternalErrorWarning",
     "SuiteRunStatus",
     "ToolCallRecord",
     "Trajectory",

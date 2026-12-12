@@ -37,6 +37,7 @@ from .runner import OpenAIBackend, run_suite_with_status
 
 DEFAULT_SUITE = "scenarios/core_ops.yaml"
 EXIT_ABORTED = 3
+EXIT_INTERNAL_ERROR = 2
 
 
 class CLIError(RuntimeError):
@@ -295,6 +296,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         },
         aborted=outcome.aborted,
         abort_reason=outcome.abort_reason,
+        internal_error=outcome.internal_error,
         guard=outcome.guard.model_dump(mode="json") if outcome.guard else None,
     )
     destination = save_report(report, args.out)
@@ -304,6 +306,11 @@ def cmd_run(args: argparse.Namespace) -> int:
     if report.aborted:
         print(f"aborted: yes ({outcome.completed}/{total} scenarios completed)")
         print(f"abort reason: {report.abort_reason}")
+    if report.internal_error:
+        print(
+            f"internal error: {report.internal_error} "
+            f"({outcome.completed}/{total} scenarios completed)"
+        )
     print(f"pass rate: {report.pass_rate:.1f}% ({report.passed}/{report.total})")
     print(f"p95 latency: {report.p95_latency_ms:.1f} ms")
     print(f"tokens/task: {report.tokens_per_task:.0f}")
@@ -317,6 +324,8 @@ def cmd_run(args: argparse.Namespace) -> int:
 
     if report.aborted:
         return EXIT_ABORTED
+    if report.internal_error:
+        return EXIT_INTERNAL_ERROR
     if args.fail_on_failure and report.failed:
         return 1
     return 0
@@ -340,6 +349,13 @@ def cmd_diff(args: argparse.Namespace) -> int:
             f"candidate run aborted: {candidate.abort_reason or 'memory guard'}",
             file=sys.stderr,
         )
+    if baseline.internal_error:
+        print(f"baseline run internal error: {baseline.internal_error}", file=sys.stderr)
+    if candidate.internal_error:
+        print(
+            f"candidate run internal error: {candidate.internal_error}",
+            file=sys.stderr,
+        )
     markdown = markdown_diff(baseline, candidate)
     if args.out is not None:
         args.out.parent.mkdir(parents=True, exist_ok=True)
@@ -355,9 +371,12 @@ def cmd_diff(args: argparse.Namespace) -> int:
 def cmd_inspect(args: argparse.Namespace) -> int:
     report = load_report(args.run)
     if args.task is None:
-        run_status = (
-            f" (ABORTED: {report.abort_reason})" if report.aborted else ""
-        )
+        if report.aborted:
+            run_status = f" (ABORTED: {report.abort_reason})"
+        elif report.internal_error:
+            run_status = f" (INTERNAL ERROR: {report.internal_error})"
+        else:
+            run_status = ""
         print(f"run: {report.run_id} ({report.total} scenarios){run_status}")
         for trajectory in report.trajectories:
             status = "PASS" if trajectory.passed else trajectory.failure_mode
@@ -375,6 +394,11 @@ def cmd_inspect(args: argparse.Namespace) -> int:
     if report.aborted:
         print(
             f"Run status: ABORTED - {report.abort_reason or 'memory guard'}",
+            file=sys.stderr if args.json else sys.stdout,
+        )
+    elif report.internal_error:
+        print(
+            f"Run status: INTERNAL ERROR - {report.internal_error}",
             file=sys.stderr if args.json else sys.stdout,
         )
     if args.json:

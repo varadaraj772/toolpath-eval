@@ -164,6 +164,79 @@ def test_snapshot_diff(tmp_path):
         assert not diff.sqlite_changed
 
 
+def test_sqlite_query_blocks_mutating_cte_and_pragmas(tmp_path):
+    config = SandboxConfig(
+        sqlite={
+            "app.db": [
+                "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT)",
+                "INSERT INTO users (name) VALUES ('Ada')",
+            ]
+        }
+    )
+    with Sandbox(config, workdir=tmp_path / "readonly") as sandbox:
+        assert sandbox.sqlite_query(
+            "app.db", "SELECT COUNT(*) FROM users"
+        )["rows"] == [[1]]
+        assert sandbox.sqlite_query(
+            "app.db", "WITH x AS (SELECT 1) SELECT COUNT(*) FROM users"
+        )["rows"] == [[1]]
+        pragma = sandbox.sqlite_query("app.db", "PRAGMA table_info(users)")
+        assert [row[1] for row in pragma["rows"]] == ["id", "name"]
+        assert sandbox.sqlite_query(
+            "app.db", "EXPLAIN SELECT * FROM users"
+        )["row_count"] >= 1
+
+        with pytest.raises(SandboxError):
+            sandbox.sqlite_query(
+                "app.db", "WITH x AS (SELECT 1) DELETE FROM users"
+            )
+        with pytest.raises(SandboxError):
+            sandbox.sqlite_query("app.db", "PRAGMA user_version = 7")
+        with pytest.raises(SandboxError):
+            sandbox.sqlite_query("app.db", "PRAGMA journal_mode = DELETE")
+        before_missing = sandbox.state_hash()
+        with pytest.raises(SandboxError):
+            sandbox.sqlite_query("missing.db", "SELECT 1")
+        assert sandbox.state_hash() == before_missing
+        assert sandbox.sqlite_query(
+            "app.db", "SELECT COUNT(*) FROM users"
+        )["rows"] == [[1]]
+
+
+def test_sqlite_execute_blocks_filesystem_escapes(tmp_path):
+    config = SandboxConfig(
+        sqlite={
+            "app.db": [
+                "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT)",
+                "INSERT INTO users (name) VALUES ('Ada')",
+            ]
+        }
+    )
+    outside = tmp_path / "outside.db"
+    with Sandbox(config, workdir=tmp_path / "escape") as sandbox:
+        with pytest.raises(SandboxError):
+            sandbox.sqlite_execute(
+                "app.db", f"ATTACH DATABASE '{outside}' AS escaped"
+            )
+        assert not outside.exists()
+
+        with pytest.raises(SandboxError):
+            sandbox.sqlite_execute("app.db", f"VACUUM INTO '{outside}'")
+        assert not outside.exists()
+
+        with pytest.raises(SandboxError):
+            sandbox.sqlite_execute("app.db", "PRAGMA user_version = 7")
+        assert sandbox.sqlite_query("app.db", "PRAGMA user_version")["rows"] == [[0]]
+
+        updated = sandbox.sqlite_execute(
+            "app.db", "UPDATE users SET name = 'Grace' WHERE id = 1"
+        )
+        assert updated["rows_affected"] == 1
+        assert sandbox.sqlite_query(
+            "app.db", "SELECT name FROM users"
+        )["rows"] == [["Grace"]]
+
+
 def test_normalize_path():
     assert normalize_path(".") == "."
     assert normalize_path("./a//b.txt") == "a/b.txt"

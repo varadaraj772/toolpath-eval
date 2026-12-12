@@ -28,7 +28,14 @@ from .memory import (
     MemoryGuardError,
     MemoryGuardReason,
 )
-from .runner import SuiteRunStatus, Trajectory, TrajectoryRunner, run_suite_with_status
+from .runner import (
+    RunAbortedWarning,
+    RunInternalErrorWarning,
+    SuiteRunStatus,
+    Trajectory,
+    TrajectoryRunner,
+    run_suite_with_status,
+)
 from .sandbox import Sandbox, SandboxConfig, SandboxState, ToolSpec
 
 __all__ = [
@@ -39,6 +46,8 @@ __all__ = [
     "MemoryGuardConfig",
     "MemoryGuardError",
     "MemoryGuardReason",
+    "RunAbortedWarning",
+    "RunInternalErrorWarning",
     "Sandbox",
     "SandboxConfig",
     "SandboxState",

@@ -258,10 +258,13 @@ def run_live(args: argparse.Namespace) -> dict:
         config={"mode": "live", "limit": args.limit},
         aborted=outcome.aborted,
         abort_reason=outcome.abort_reason,
+        internal_error=outcome.internal_error,
         guard=outcome.guard.model_dump(mode="json") if outcome.guard else None,
     )
     if outcome.aborted:
         print(f"ABORTED: {outcome.abort_reason}")
+    if outcome.internal_error:
+        print(f"INTERNAL ERROR: {outcome.internal_error}")
     print(
         f"live: {report.passed}/{report.total} passed, "
         f"p95 {report.p95_latency_ms:.1f} ms, "
@@ -273,6 +276,7 @@ def run_live(args: argparse.Namespace) -> dict:
         "runtime_s": round(time.perf_counter() - started, 3),
         "aborted": outcome.aborted,
         "abort_reason": outcome.abort_reason,
+        "internal_error": outcome.internal_error,
         "suite": {
             "id": suite.suite_id,
             "name": suite.name,

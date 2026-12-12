@@ -159,8 +159,7 @@ BUILTIN_TOOL_SPECS: dict[str, ToolSpec] = {
             },
             "required": ["db", "sql"],
         },
-    ),
-    "sqlite_execute": ToolSpec(
+    ),    "sqlite_execute": ToolSpec(
         name="sqlite_execute",
         description="Execute one mutating SQL statement against a sandbox SQLite database.",
         parameters={
@@ -398,6 +397,84 @@ def _validate_db_name(name: str) -> str:
     return name
 
 
+# Read-only queries may use SELECT, CTEs, and a small set of introspection pragmas.
+_QUERY_ACTIONS = frozenset(
+    {
+        sqlite3.SQLITE_SELECT,
+        sqlite3.SQLITE_READ,
+        sqlite3.SQLITE_FUNCTION,
+        sqlite3.SQLITE_RECURSIVE,
+    }
+)
+_SAFE_QUERY_PRAGMAS = frozenset(
+    {
+        "collation_list",
+        "compile_options",
+        "database_list",
+        "foreign_key_check",
+        "foreign_key_list",
+        "freelist_count",
+        "function_list",
+        "index_info",
+        "index_list",
+        "index_xinfo",
+        "integrity_check",
+        "module_list",
+        "page_count",
+        "page_size",
+        "pragma_list",
+        "quick_check",
+        "schema_version",
+        "table_info",
+        "table_list",
+        "table_xinfo",
+        "user_version",
+    }
+)
+_DENIED_SQL_FUNCTIONS = frozenset({"load_extension", "readfile", "writefile"})
+
+
+def _sql_function_name(arg1: Any, arg2: Any) -> str:
+    value = arg2 if arg2 is not None else arg1
+    return str(value or "").lower()
+
+
+def _query_authorizer(
+    action: int,
+    arg1: Any,
+    arg2: Any,
+    dbname: Any,
+    trigger: Any,
+) -> int:
+    del dbname, trigger
+    if action in _QUERY_ACTIONS:
+        if action == sqlite3.SQLITE_FUNCTION and _sql_function_name(arg1, arg2) in (
+            _DENIED_SQL_FUNCTIONS
+        ):
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+    if action == sqlite3.SQLITE_PRAGMA and str(arg1 or "").lower() in _SAFE_QUERY_PRAGMAS:
+        return sqlite3.SQLITE_OK
+    return sqlite3.SQLITE_DENY
+
+
+def _execute_authorizer(
+    action: int,
+    arg1: Any,
+    arg2: Any,
+    dbname: Any,
+    trigger: Any,
+) -> int:
+    del dbname, trigger
+    if action in {sqlite3.SQLITE_ATTACH, sqlite3.SQLITE_DETACH, sqlite3.SQLITE_PRAGMA}:
+        return sqlite3.SQLITE_DENY
+    if action == sqlite3.SQLITE_FUNCTION and _sql_function_name(
+        arg1, arg2
+    ) in _DENIED_SQL_FUNCTIONS:
+        return sqlite3.SQLITE_DENY
+    return sqlite3.SQLITE_OK
+
+
 # ---------------------------------------------------------------------------
 # Sandbox
 # ---------------------------------------------------------------------------
@@ -454,7 +531,9 @@ class Sandbox:
 
     def snapshot(self) -> SandboxState:
         sqlite_state = {
-            name: self._dump_database(path) for name, path in sorted(self._db_paths.items())
+            name: self._dump_database(path)
+            for name, path in sorted(self._db_paths.items())
+            if path.exists()
         }
         return SandboxState(
             files=dict(sorted(self.files.items())),
@@ -574,12 +653,18 @@ class Sandbox:
         if statement not in {"SELECT", "WITH", "PRAGMA", "EXPLAIN"}:
             raise SandboxError("sqlite_query only accepts read-only statements")
         path = self._db_path(db)
-        connection = sqlite3.connect(path)
+        if not path.exists():
+            raise SandboxError(f"database not found: {db}")
+        connection = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
         try:
+            connection.execute("PRAGMA query_only = ON")
+            connection.set_authorizer(_query_authorizer)
             cursor = connection.execute(sql)
             columns = [description[0] for description in cursor.description or []]
             rows = [list(row) for row in cursor.fetchall()]
             return {"columns": columns, "rows": rows, "row_count": len(rows)}
+        except sqlite3.DatabaseError as exc:
+            raise SandboxError(f"query rejected: {exc}") from exc
         finally:
             connection.close()
 
@@ -587,12 +672,16 @@ class Sandbox:
         path = self._db_path(db)
         connection = sqlite3.connect(path)
         try:
+            connection.set_authorizer(_execute_authorizer)
             cursor = connection.execute(sql)
             connection.commit()
             return {
                 "rows_affected": cursor.rowcount,
                 "lastrowid": cursor.lastrowid,
             }
+        except sqlite3.DatabaseError as exc:
+            connection.rollback()
+            raise SandboxError(f"statement rejected: {exc}") from exc
         finally:
             connection.close()
 

@@ -17,8 +17,8 @@ that can be attached to a pull request.
 1. **Scenario loader** reads local YAML suites, BFCL v3, or Glaive v2. Dataset reads
    use `streaming=True` by default.
 2. **Deterministic sandbox** provides an in-memory filesystem, real SQLite databases in
-   a temporary directory, and an in-process HTTP router. Final state is canonicalized
-   and hashed with SHA-256.
+   a temporary directory with an authorizer that blocks filesystem-attaching SQL, and an
+   in-process HTTP router. Final state is canonicalized and hashed with SHA-256.
 3. **Local runner** calls any OpenAI-compatible `/v1/chat/completions` endpoint, handles
    multi-turn tool loops, and records latency, token usage, retries, and validation
    errors.
@@ -30,6 +30,8 @@ that can be attached to a pull request.
 ## Features
 
 - Deterministic mock filesystem, SQLite, and HTTP routes with a reproducible state hash.
+- SQLite query and write tools run behind read-only connections and an authorizer that
+  denies `ATTACH`, `DETACH`, mutating pragmas, and external file writes.
 - Single-turn and multi-turn tool-calling trajectories.
 - Raw and parsed tool arguments, Pydantic validation errors, per-call latency, retry
   count, prompt/completion tokens, tokens per second, and sandbox diff.
@@ -158,9 +160,15 @@ swap growth. A partial run report is still written with `aborted: true`,
 status code 3, distinct from assertion failures (status 1 with `--fail-on-failure`) and
 normal completion (status 0).
 
-`diff` and `inspect` show the abort reason for any aborted report. Comparing against an
-aborted baseline or candidate reports `INCONCLUSIVE (aborted run)` rather than an
-improvement or regression.
+Unexpected harness errors, such as an invalid SQLite seed or an evaluator bug, are not
+recorded as fake agent failures. They stop the suite with `internal_error`, keep the
+completed trajectories, write the partial report, and exit with status code 2. This is
+separate from model and endpoint failures, which still produce normal failed
+trajectories.
+
+`diff` and `inspect` show the abort or internal-error reason for any affected report.
+Comparing against an aborted run reports `INCONCLUSIVE (aborted run)`; comparing an
+internal harness error reports `INCONCLUSIVE (internal error)`.
 
 ### `diff`
 
@@ -173,7 +181,8 @@ The Markdown output compares pass rate, p95 latency, tokens per task, retries, a
 failure mode. It also lists task-level regressions and fixes. `--fail-on-regression`
 returns exit code 1 when the verdict starts with `REGRESSION`. If either report was
 aborted, the status lines include the abort reason and the verdict is
-`INCONCLUSIVE (aborted run)`.
+`INCONCLUSIVE (aborted run)`. Internal harness errors produce
+`INCONCLUSIVE (internal error)`.
 
 ### `inspect`
 
@@ -185,8 +194,8 @@ toolpath-eval inspect run.json --task cfg-disable-debug --json
 
 The human-readable view shows every turn, tool call, raw and parsed arguments, tool
 result, validation error, sandbox diff, state hash, and assertion outcome. For an
-aborted run, it also prints the abort reason. With `--json`, the abort notice is written
-to `stderr` so `stdout` remains valid JSON for piping into other tools.
+aborted or internally failed run, it also prints the reason. With `--json`, that notice
+is written to `stderr` so `stdout` remains valid JSON for piping into other tools.
 
 ### `publish`
 
@@ -387,22 +396,28 @@ from toolpath_eval.assertions import (
 Example:
 
 ```python
-from toolpath_eval.assertions import evaluate
 from toolpath_eval.memory import BoundedTrajectoryStore
 from toolpath_eval.mockllm import ScriptedBackend
 from toolpath_eval.loaders import load_suite
-from toolpath_eval.runner import run_suite
+from toolpath_eval.runner import run_suite_with_status
 
 suite = load_suite("scenarios/core_ops.yaml")
 backend = ScriptedBackend(suite)
 with BoundedTrajectoryStore("runs.sqlite3", batch_size=8) as store:
-    trajectories = run_suite(
+    outcome = run_suite_with_status(
         suite.scenarios, backend, "mock", "example-run", store=store
     )
+    if outcome.aborted:
+        print("partial run:", outcome.abort_reason)
+    if outcome.internal_error:
+        print("harness error:", outcome.internal_error)
 ```
 
-`run_suite` creates a fresh sandbox per scenario, runs the trajectory, evaluates it, and
-closes the sandbox before moving on.
+`run_suite_with_status` creates a fresh sandbox per scenario, runs the trajectory,
+evaluates it, and closes the sandbox before moving on. Completed trajectories are
+persisted incrementally. The older `run_suite` list-returning wrapper remains available
+and emits `RunAbortedWarning` or `RunInternalErrorWarning` when it returns partial
+results.
 
 ### Failure precedence
 
@@ -458,9 +473,10 @@ The suite runner applies five guardrails:
 - bounded batch flushing.
 
 `tests/test_memory_guard.py` mocks `psutil` counters to assert every abort reason,
-per-turn stopping, clean between-scenario stopping, partial SQLite persistence, and CLI
-reporting through `run`, `diff`, and `inspect`. Both tests use the deterministic
-scripted backend, so they run without a server.
+per-turn stopping, clean between-scenario stopping, partial SQLite persistence, warning
+behavior from the compatibility wrapper, internal-error isolation, and CLI reporting
+through `run`, `diff`, and `inspect`. Both tests use the deterministic scripted backend,
+so they run without a server.
 
 ## Trajectory record
 
@@ -492,7 +508,7 @@ Observed in this build:
 
 - `ruff check`: all checks passed.
 - `pip check`: no broken requirements.
-- `pytest`: 46 passed in about 1.2 seconds on Python 3.12.13.
+- `pytest`: 51 passed in about 1.3 seconds on Python 3.12.13.
 - Offline benchmark: 30 trajectories in about 1.0 second, results saved to
   `benchmarks/results.json`.
 
@@ -550,7 +566,9 @@ toolpath-eval/
   required fields, arrays, nested objects, enums as primitive types, and scalar types.
   Use a real Pydantic model for richer validation.
 - State expectations are declarative. SQLite checks run against the live sandbox at
-  evaluation time.
+  evaluation time. SQLite tool calls are intentionally restricted: read queries use
+  read-only connections, and writes cannot use `ATTACH`, `DETACH`, mutating pragmas, or
+  external file operations. Seed schemas through the scenario configuration instead.
 - Offline token counts are estimates. Live counts prefer the endpoint's `usage` object.
 - `publish` is intentionally manual. Nothing in the framework uploads artifacts on its
   own.

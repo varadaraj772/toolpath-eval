@@ -62,6 +62,7 @@ class RunReport(BaseModel):
     environment: JSONDict = Field(default_factory=dict)
     aborted: bool = False
     abort_reason: str | None = None
+    internal_error: str | None = None
     guard: JSONDict | None = None
 
     @property
@@ -110,9 +111,10 @@ def summarize(
     finished_at: datetime | None = None,
     aborted: bool = False,
     abort_reason: str | None = None,
+    internal_error: str | None = None,
     guard: JSONDict | None = None,
 ) -> RunReport:
-    if not trajectories and not aborted:
+    if not trajectories and not aborted and not internal_error:
         raise ValueError("cannot summarize an empty trajectory list")
 
     total = len(trajectories)
@@ -180,6 +182,7 @@ def summarize(
         environment=environment_snapshot(),
         aborted=aborted,
         abort_reason=abort_reason,
+        internal_error=internal_error,
         guard=guard,
     )
 
@@ -207,6 +210,8 @@ def _format_pct_delta(baseline: float, candidate: float) -> str:
 def verdict(baseline: RunReport, candidate: RunReport) -> str:
     if baseline.aborted or candidate.aborted:
         return "INCONCLUSIVE (aborted run)"
+    if baseline.internal_error or candidate.internal_error:
+        return "INCONCLUSIVE (internal error)"
     pass_delta = candidate.pass_rate - baseline.pass_rate
     if pass_delta < 0:
         return "REGRESSION"
@@ -248,6 +253,16 @@ def markdown_diff(
         lines.insert(
             -1,
             f"**Candidate status:** ABORTED - {candidate.abort_reason or 'memory guard'}",
+        )
+    if baseline.internal_error:
+        lines.insert(
+            -1,
+            f"**Baseline status:** INTERNAL ERROR - {baseline.internal_error}",
+        )
+    if candidate.internal_error:
+        lines.insert(
+            -1,
+            f"**Candidate status:** INTERNAL ERROR - {candidate.internal_error}",
         )
     lines.extend(
         [

@@ -17,10 +17,13 @@ from toolpath_eval.memory import (
 from toolpath_eval.mockllm import ScriptedBackend
 from toolpath_eval.reporter import load_report, summarize
 from toolpath_eval.runner import (
+    RunAbortedWarning,
+    RunInternalErrorWarning,
     SuiteRunStatus,
     run_suite,
     run_suite_with_status,
 )
+from toolpath_eval.sandbox import SandboxConfig
 
 MIB = 1024 * 1024
 
@@ -243,6 +246,53 @@ def test_run_suite_auto_guard_for_live_backend(monkeypatch, suite):
     assert outcome.guard is not None
 
 
+def test_run_suite_wrapper_warns_on_abort(monkeypatch, suite):
+    state = healthy_state()
+    install_fake_memory(monkeypatch, state)
+    guard = MemoryGuard(MemoryGuardConfig(min_available_mb=1024))
+    state["available_mb"] = 256
+    with pytest.warns(RunAbortedWarning):
+        trajectories = run_suite(
+            [suite.scenarios[0]],
+            ScriptedBackend(suite),
+            "mock",
+            "wrapper-warning",
+            memory_guard=guard,
+        )
+    assert trajectories == []
+
+
+def test_internal_error_is_not_recorded_as_agent_failure(suite, tmp_path):
+    scenario = suite.scenarios[0].model_copy(deep=True)
+    scenario.sandbox = SandboxConfig(sqlite={"app.db": ["THIS IS NOT SQL"]})
+    store = BoundedTrajectoryStore(tmp_path / "internal.sqlite3", batch_size=2)
+    try:
+        outcome = run_suite_with_status(
+            [suite.scenarios[0], scenario],
+            ScriptedBackend(suite),
+            "mock",
+            "internal-error",
+            store=store,
+        )
+        assert outcome.aborted is False
+        assert outcome.completed == 1
+        assert outcome.internal_error is not None
+        assert "OperationalError" in outcome.internal_error
+        assert outcome.trajectories[0].task_id == suite.scenarios[0].id
+        assert store.count() == 1
+    finally:
+        store.close()
+
+    with pytest.warns(RunInternalErrorWarning):
+        trajectories = run_suite(
+            [scenario],
+            ScriptedBackend(suite),
+            "mock",
+            "internal-warning",
+        )
+    assert trajectories == []
+
+
 def test_summarize_allows_empty_aborted_run(suite):
     report = summarize(
         [],
@@ -341,6 +391,55 @@ def test_cli_surfaces_abort_in_run_diff_and_inspect(
     assert "INCONCLUSIVE (aborted run)" in captured.out
     assert "baseline run aborted" in captured.err
     assert "candidate run aborted" in captured.err
+
+
+def test_cli_surfaces_internal_error(
+    monkeypatch, suite_path, tmp_path, capsys
+):
+    outcome = SuiteRunStatus(internal_error="OperationalError: forced test error")
+
+    def fake_run(*args, **kwargs):
+        return outcome
+
+    monkeypatch.setattr("toolpath_eval.cli.run_suite_with_status", fake_run)
+    out = tmp_path / "internal-error.json"
+    code = cli.main(
+        [
+            "run",
+            "--suite",
+            str(suite_path),
+            "--base-url",
+            "http://127.0.0.1:9/v1",
+            "--model",
+            "mock",
+            "--out",
+            str(out),
+            "--limit",
+            "1",
+            "--quiet",
+            "--min-free-ram-mb",
+            "0",
+        ]
+    )
+    assert code == cli.EXIT_INTERNAL_ERROR
+    assert "internal error: OperationalError" in capsys.readouterr().out
+
+    report = load_report(out)
+    assert report.internal_error == "OperationalError: forced test error"
+    assert report.aborted is False
+    assert report.total == 0
+
+    code = cli.main(["inspect", str(out)])
+    listing = capsys.readouterr().out
+    assert code == 0
+    assert "INTERNAL ERROR: OperationalError" in listing
+
+    code = cli.main(["diff", str(out), str(out)])
+    captured = capsys.readouterr()
+    assert code == 0
+    assert "INCONCLUSIVE (internal error)" in captured.out
+    assert "INTERNAL ERROR" in captured.out
+    assert "internal error" in captured.err
 
 
 def test_aborted_report_round_trip(tmp_path, suite):
