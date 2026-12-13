@@ -149,6 +149,30 @@ def test_external_tool_stub(tmp_path):
         assert payload["arguments"] == {"city": "Paris"}
 
 
+def test_state_hash_includes_schema_objects(tmp_path):
+    config = SandboxConfig(
+        sqlite={
+            "app.db": [
+                "CREATE TABLE t (id INTEGER PRIMARY KEY, value TEXT)",
+                "INSERT INTO t (value) VALUES ('initial')",
+            ]
+        }
+    )
+    with Sandbox(config, workdir=tmp_path / "schema") as sandbox:
+        table_only = sandbox.state_hash()
+        sandbox.sqlite_execute("app.db", "CREATE INDEX idx_t_value ON t(value)")
+        with_index = sandbox.state_hash()
+        sandbox.sqlite_execute("app.db", "CREATE VIEW v AS SELECT value FROM t")
+        with_view = sandbox.state_hash()
+        sandbox.sqlite_execute(
+            "app.db",
+            "CREATE TRIGGER tr AFTER INSERT ON t "
+            "BEGIN UPDATE t SET value = value; END",
+        )
+        with_trigger = sandbox.state_hash()
+        assert len({table_only, with_index, with_view, with_trigger}) == 4
+
+
 def test_snapshot_diff(tmp_path):
     config = SandboxConfig(files={"keep.txt": "one", "drop.txt": "gone"})
     with Sandbox(config, workdir=tmp_path / "diff") as sandbox:

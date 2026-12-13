@@ -33,9 +33,12 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = [
+    "build>=1.2,<2",
+    "mypy>=1.11,<2",
     "pytest>=8.3,<10",
     "pytest-cov>=6,<8",
     "ruff>=0.9,<1",
+    "types-PyYAML>=6.0,<7",
 ]
 
 [project.scripts]
@@ -45,7 +48,7 @@ toolpath-eval = "toolpath_eval.cli:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-toolpath_eval = ["scenarios/*.yaml"]
+toolpath_eval = ["py.typed", "scenarios/*.yaml"]
 
 [tool.ruff]
 line-length = 100
@@ -61,5 +64,21 @@ known-first-party = ["toolpath_eval"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["."]
 addopts = "-ra"
 filterwarnings = ["error::DeprecationWarning:toolpath_eval.*"]
+
+[tool.coverage.run]
+source = ["src/toolpath_eval"]
+
+[tool.coverage.report]
+fail_under = 85
+show_missing = true
+
+[tool.mypy]
+python_version = "3.10"
+check_untyped_defs = true
+ignore_missing_imports = true
+follow_imports = "skip"
+warn_unused_ignores = true
+files = ["src/toolpath_eval"]

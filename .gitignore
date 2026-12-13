@@ -23,6 +23,7 @@ htmlcov/
 run*.json
 toolpath_runs.sqlite3
 .env
+TOOLPATH_EVAL_VALIDATION*.md
 
 # OS / editors
 .DS_Store

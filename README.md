@@ -38,17 +38,22 @@ that can be attached to a pull request.
 - The required assertions, dataset ground-truth argument matching, and a tool-call cap.
 - Six exact failure modes with stable precedence.
 - SQLite persistence in bounded batches with `gc.collect()` after each flush.
+- Persistence failures return a partial status with `internal_error` instead of raising.
 - Per-scenario and per-turn RAM and swap guards that stop live runs before swap thrashing.
 - Streaming adapters for BFCL v3 and Glaive Function Calling v2.
-- 15 bundled coding and operations scenarios that need zero downloads.
+- 15 bundled core scenarios plus 5 extended scenarios for prompt injection, tool
+  avoidance, ambiguity, user correction, and idempotency.
 - CLI commands: `run`, `diff`, `inspect`, `publish`.
-- Report sanitization for endpoint credentials, query strings, fragments, and absolute
-  suite paths.
-- Compatibility checks that reject suite, model, profile, scope, and configuration
-  mismatches before reporting a regression verdict.
+- Recursive report sanitization for endpoint credentials, query strings, fragments,
+  token paths, nested config, trajectory messages, and absolute suite paths.
+- Extensible redaction patterns with `--redact-regex` and high-entropy token detection.
+- Suite content hashes, offline plan hashes, run fingerprints, and schema versions for
+  strict report identity.
+- Compatibility checks that reject suite content, model, profile, scope, schema, and
+  configuration mismatches before reporting a regression verdict.
 - Offline benchmark with a real local OpenAI-compatible HTTP server and deterministic
-  fault injection.
-- Package-data bundled `core_ops.yaml` for installed CLI use outside a checkout.
+  fault injection, plus repeat-run stability statistics.
+- Package-data bundled scenarios for installed CLI use outside a checkout.
 
 ## Install
 
@@ -144,6 +149,7 @@ toolpath-eval run --suite scenarios/core_ops.yaml \
 | `--min-free-ram-mb N` | RAM pre-flight and live guard threshold, default 1024. Use 0 to disable the RAM floor. |
 | `--max-swap-percent N` | Abort when total swap usage reaches this percent, default 85. |
 | `--max-swap-growth-mb N` | Abort when swap grows by this many MiB since run start, default 256. |
+| `--redact-regex REGEX` | Additional report redaction pattern, repeatable. |
 | `--offline` | Use the scripted mock model. |
 | `--fault-profile {baseline,degraded}` | Offline fault injection profile. |
 | `--no-streaming` | Disable Hugging Face streaming. |
@@ -190,8 +196,9 @@ The Markdown output compares pass rate, p95 latency, tokens per task, retries, a
 failure mode. It also lists task-level regressions and fixes. `--fail-on-regression`
 returns exit code 1 when the verdict starts with `REGRESSION`.
 
-Reports are compared only when their suite identity, model identity, profile, scenario
-count, and evaluation configuration match. Incompatible reports produce
+Reports are compared only when their schema version, suite identity and content hash,
+offline plan hash, run fingerprint, model identity, profile, scenario count, and
+evaluation configuration match. Incompatible reports produce
 `INCONCLUSIVE (incompatible reports)` with the specific mismatch reasons. Aborted runs
 produce `INCONCLUSIVE (aborted run)`, and internal harness errors produce
 `INCONCLUSIVE (internal error)`.
@@ -503,30 +510,49 @@ Each trajectory includes:
 - Initial and final state SHA-256, sandbox diff, stop reason, timeout flag.
 - Pass/fail, failure mode, failure detail, and every assertion result.
 
-Run reports add pass rate, p50/p95/mean latency, tokens per task, failure counts,
-environment versions, suite metadata, and memory guard status (`aborted`,
-`abort_reason`, and guard stats).
+Run reports add schema version, suite content hash, offline plan hash, run fingerprint,
+pass rate, p50/p95/mean latency, tokens per task, failure counts, environment versions,
+suite metadata, and memory guard status (`aborted`, `abort_reason`, and guard stats).
 
 Persisted reports sanitize endpoint identifiers before writing. URL credentials, query
-strings, fragments, token-like path segments, and absolute local suite paths are
-removed. Scheme, host, port, path, suite id, and a safe suite basename are retained.
+strings, fragments, token-like path segments, absolute local paths, and nested secrets
+are removed. Scheme, host, port, path, suite id, safe suite basename, normal text, and
+public URLs are retained.
+
+Secret redaction follows the same two-stage approach used by mainstream scanners:
+
+- Provider patterns for GitHub, AWS, Slack, Google, JWT, Stripe, and Bearer tokens.
+- A gitleaks-style generic keyword rule (`api_key`, `password`, `token`, and similar)
+  for `key = value` or `key: value` assignments.
+- Base64 entropy detection (`>= 4.5` bits per character) modeled on detect-secrets,
+  with allowlists for hex digests, UUIDs, semantic versions, and `${...}` or `{{...}}`
+  templates so normal configuration values are not redacted.
+
+Add organization-specific formats with `--redact-regex` or
+`set_extra_secret_patterns()`; both extend the defaults instead of replacing them.
 
 ## Verification
 
 ```bash
 .venv/bin/ruff check src benchmarks tests
+.venv/bin/mypy src/toolpath_eval
 .venv/bin/pip check
 .venv/bin/pytest -v
 .venv/bin/python benchmarks/run_local_eval.py --offline
+.venv/bin/python benchmarks/repeat_eval.py --repeat 5
+actionlint .github/workflows/ci.yml
 ```
 
 Observed in this build:
 
 - `ruff check`: all checks passed.
+- `mypy`: no issues in 11 source files.
 - `pip check`: no broken requirements.
-- `pytest`: 60 passed in about 1.4 seconds on Python 3.12.13.
-- Offline benchmark: 30 trajectories in about 1.0 second, results saved to
-  `benchmarks/results.json`.
+- `pytest`: 94 passed in about 2.6 seconds on Python 3.12.13.
+- Coverage: 89.60% total, above the 85% gate.
+- Offline benchmark: 30 trajectories in about 1.0 second.
+- Repeat benchmark: median pass rate and per-task consistency reported separately for
+  baseline and fault-injected runs.
 
 Tests use a threaded local OpenAI-compatible HTTP server on an ephemeral port. They do
 not require network access, a GPU, or an API key. Stop criteria are deterministic; the
@@ -537,6 +563,9 @@ timeout.
 
 ```text
 toolpath-eval/
+├── .github/
+│   └── workflows/
+│       └── ci.yml
 ├── pyproject.toml
 ├── MANIFEST.in
 ├── README.md
@@ -546,11 +575,14 @@ toolpath-eval/
 │   ├── architecture.svg
 │   └── regression_report.svg
 ├── scenarios/
-│   └── core_ops.yaml
+│   ├── core_ops.yaml
+│   └── extended_ops.yaml
 ├── src/toolpath_eval/
 │   ├── __init__.py
 │   ├── assertions.py
 │   ├── cli.py
+│   ├── fingerprint.py
+│   ├── py.typed
 │   ├── loaders.py
 │   ├── memory.py
 │   ├── mockllm.py
@@ -559,17 +591,23 @@ toolpath-eval/
 │   ├── sanitize.py
 │   ├── sandbox.py
 │   └── scenarios/
-│       └── core_ops.yaml
+│       ├── core_ops.yaml
+│       └── extended_ops.yaml
 ├── benchmarks/
+│   ├── repeat_eval.py
 │   ├── run_local_eval.py
 │   └── results.json
 └── tests/
     ├── conftest.py
     ├── test_assertions.py
     ├── test_cli_diff.py
+    ├── test_extended_scenarios.py
+    ├── test_fingerprint.py
     ├── test_loaders.py
     ├── test_memory_guard.py
     ├── test_memory_leaks.py
+    ├── test_parallel_tools.py
+    ├── test_repeat_eval.py
     ├── test_sanitize.py
     └── test_sandbox.py
 ```
@@ -590,6 +628,19 @@ toolpath-eval/
   evaluation time. SQLite tool calls are intentionally restricted: read queries use
   read-only connections, and writes cannot use `ATTACH`, `DETACH`, mutating pragmas, or
   external file operations. Seed schemas through the scenario configuration instead.
+- Report sanitization uses sensitive keys, known token patterns, configurable custom
+  regexes, high-entropy token detection, local path prefixes, nested traversal, and
+  serialization boundaries. It cannot guarantee detection of every arbitrary secret
+  format embedded in prose without an organization-specific pattern.
+- Compatibility compares every evaluation config key by default. Only explicitly
+  classified metadata is excluded. The benchmark-only compatibility renderer is private
+  and is not reachable through ordinary CLI `diff`.
+- CI runs actionlint on the workflow, then Ruff, mypy, `pip check`, pytest with an 85%
+  coverage gate, wheel and sdist builds, and an installed-wheel offline smoke test
+  across Python 3.10 to 3.13.
+- Repeat-run statistics are available through `benchmarks/repeat_eval.py`. Extended
+  scenarios cover prompt injection, tool avoidance, ambiguity, user correction, and
+  idempotency; parallel tool-call execution is covered by a focused runner test.
 - Offline token counts are estimates. Live counts prefer the endpoint's `usage` object.
 - `publish` is intentionally manual. Nothing in the framework uploads artifacts on its
   own.

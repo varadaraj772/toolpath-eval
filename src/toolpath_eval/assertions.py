@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import json
 from enum import Enum
-from typing import Any
+from typing import Any, cast
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
@@ -246,7 +246,7 @@ def assert_pydantic_output(
         if isinstance(schema, type) and issubclass(schema, BaseModel):
             schema.model_validate(parsed)
         else:
-            model = build_pydantic_model("Output", schema)
+            model = build_pydantic_model("Output", cast(JSONDict, schema))
             model.model_validate(parsed)
     except ValidationError as exc:
         return AssertionResult(

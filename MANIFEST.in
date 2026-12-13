@@ -1,4 +1,4 @@
 include README.md
 include LICENSE
-include scenarios/core_ops.yaml
+recursive-include scenarios *.yaml
 recursive-include src/toolpath_eval/scenarios *.yaml

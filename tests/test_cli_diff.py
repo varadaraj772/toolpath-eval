@@ -9,9 +9,9 @@ from toolpath_eval import cli
 from toolpath_eval.assertions import FailureMode
 from toolpath_eval.mockllm import DEFAULT_FAULT_MAP, ScriptedBackend, SuiteResponder
 from toolpath_eval.reporter import (
+    _markdown_diff_unchecked,
     compatibility_issues,
     load_report,
-    markdown_diff,
     save_report,
     summarize,
     verdict,
@@ -200,14 +200,31 @@ def test_missing_config_fields_are_inconclusive(report_paths):
     assert verdict(base, candidate) == "INCONCLUSIVE (incompatible reports)"
 
 
+@pytest.mark.parametrize(
+    "field,value,reason",
+    [
+        ("schema_version", 99, "schema version"),
+        ("suite_hash", "other-suite-hash", "suite content hash"),
+        ("offline_plan_hash", "other-plan-hash", "offline plan hash"),
+        ("run_fingerprint", "other-run-fingerprint", "run fingerprint"),
+    ],
+)
+def test_report_identity_hash_mismatch_is_inconclusive(
+    report_paths, field, value, reason
+):
+    baseline, _, _, _ = report_paths
+    candidate = baseline.model_copy(update={field: value})
+    issues = compatibility_issues(baseline, candidate)
+    assert any(reason in issue for issue in issues)
+    assert verdict(baseline, candidate) == "INCONCLUSIVE (incompatible reports)"
+
+
 def test_benchmark_opt_out_is_isolated_from_cli(
     report_paths, tmp_path, capsys
 ):
     baseline, _, _, _ = report_paths
     other = baseline.model_copy(update={"model": "other-model"})
-    opt_out = markdown_diff(
-        baseline, other, enforce_compatibility=False
-    )
+    opt_out = _markdown_diff_unchecked(baseline, other)
     assert "INCONCLUSIVE (incompatible reports)" not in opt_out
     assert verdict(baseline, other).startswith("INCONCLUSIVE")
 

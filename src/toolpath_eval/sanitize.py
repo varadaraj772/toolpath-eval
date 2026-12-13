@@ -2,12 +2,140 @@
 
 from __future__ import annotations
 
+import math
 import re
+from collections import Counter
+from collections.abc import Iterable
 from pathlib import Path
 from urllib.parse import parse_qsl, unquote, urlsplit, urlunsplit
 
-_TOKEN_PATTERN = re.compile(r"(?i)\b(?:sk|hf|api)[-_][A-Za-z0-9_-]{8,}\b")
+_SECRET_PATTERNS = (
+    re.compile(
+        r"(?i)\b(?:sk|hf|api)[-_](?=[A-Za-z0-9_-]{8,}\b)"
+        r"(?=[A-Za-z0-9_-]*\d)[A-Za-z0-9_-]{8,}\b"
+    ),
+    re.compile(r"(?i)\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b"),
+    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
+    re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b"),
+    re.compile(r"\bAIza[0-9A-Za-z_-]{30,}\b"),
+    re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b"),
+    re.compile(r"(?i)\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{10,}\b"),
+    re.compile(r"\bsk-proj-[A-Za-z0-9_-]{20,}\b"),
+    re.compile(r"\bsk-svcacct-[A-Za-z0-9_-]{20,}\b"),
+    re.compile(r"\bsk-ant-[A-Za-z0-9_-]{20,}\b"),
+    re.compile(r"\bsk-admin-[A-Za-z0-9_-]{20,}\b"),
+)
+_BEARER_PATTERN = re.compile(
+    r"(?i)\b(bearer)\s+[A-Za-z0-9._~+/-]{10,}=*"
+)
+_GENERIC_ASSIGNMENT_KEY = (
+    r"(?:api[_-]?key|access[_-]?key|secret[_-]?key|client[_-]?secret|"
+    r"access[_-]?token|auth[_-]?token|refresh[_-]?token|id[_-]?token|"
+    r"password|passwd|credential|creds|secret|token)"
+)
+_GENERIC_ASSIGNMENT_PATTERN = re.compile(
+    r"(?i)\b(" + _GENERIC_ASSIGNMENT_KEY + r")\b"
+    r"([ \t]*[:=][ \t]*)(['\"]?)([A-Za-z0-9_./+=-]{10,150})\3"
+)
+_HIGH_ENTROPY_CANDIDATE = re.compile(
+    r"(?<![A-Za-z0-9_-])[A-Za-z0-9_-]{32,128}(?![A-Za-z0-9_-])"
+)
 _WINDOWS_ABSOLUTE = re.compile(r"^[A-Za-z]:[\\/]")
+_EXTRA_SECRET_PATTERNS: tuple[re.Pattern[str], ...] = ()
+
+
+def set_extra_secret_patterns(patterns: Iterable[str]) -> None:
+    """Register additional regex patterns for this process.
+
+    This covers organization-specific secret formats without weakening the
+    conservative defaults.
+    """
+
+    compiled: list[re.Pattern[str]] = []
+    for pattern in patterns:
+        try:
+            compiled.append(re.compile(pattern))
+        except re.error as exc:
+            raise ValueError(f"invalid redaction regex {pattern!r}: {exc}") from exc
+    global _EXTRA_SECRET_PATTERNS
+    _EXTRA_SECRET_PATTERNS = tuple(compiled)
+
+
+def reset_extra_secret_patterns() -> None:
+    global _EXTRA_SECRET_PATTERNS
+    _EXTRA_SECRET_PATTERNS = ()
+
+
+def _entropy(value: str) -> float:
+    counts = Counter(value)
+    length = len(value)
+    return -sum(
+        (count / length) * math.log2(count / length)
+        for count in counts.values()
+    )
+
+
+def _looks_like_high_entropy_secret(value: str) -> bool:
+    if len(value) < 32:
+        return False
+    if re.fullmatch(r"[0-9a-fA-F]+", value):
+        return False
+    if re.fullmatch(r"[0-9a-fA-F-]{36}", value):
+        return False
+    if not (
+        any(char.islower() for char in value)
+        and any(char.isupper() for char in value)
+        and any(char.isdigit() for char in value)
+    ):
+        return False
+    return _entropy(value) >= 4.5
+
+
+def _looks_like_assignment_secret(value: str) -> bool:
+    candidate = value.strip()
+    if len(candidate) < 10:
+        return False
+    if candidate.lower() in {"true", "false", "null", "none", "undefined"}:
+        return False
+    if candidate.startswith(("${", "{{", "%", "$")):
+        return False
+    if re.fullmatch(r"[0-9a-fA-F-]{36}", candidate):
+        return False
+    return not re.fullmatch(r"v?\d+(?:\.\d+)+", candidate)
+
+
+def _replace_generic_assignment(match: re.Match[str]) -> str:
+    value = match.group(4)
+    if not _looks_like_assignment_secret(value):
+        return match.group(0)
+    quote = match.group(3)
+    return f"{match.group(1)}{match.group(2)}{quote}[redacted]{quote}"
+
+
+def _replace_high_entropy(match: re.Match[str]) -> str:
+    value = match.group(0)
+    return "[redacted]" if _looks_like_high_entropy_secret(value) else value
+
+
+def _redact_secrets(text: str) -> str:
+    text = _BEARER_PATTERN.sub(r"\1 [redacted]", text)
+    text = _GENERIC_ASSIGNMENT_PATTERN.sub(_replace_generic_assignment, text)
+    for pattern in (*_SECRET_PATTERNS, *_EXTRA_SECRET_PATTERNS):
+        text = pattern.sub("[redacted]", text)
+    return _HIGH_ENTROPY_CANDIDATE.sub(_replace_high_entropy, text)
+
+
+def _contains_secret(text: str) -> bool:
+    if _BEARER_PATTERN.search(text):
+        return True
+    if _GENERIC_ASSIGNMENT_PATTERN.search(text):
+        return True
+    if any(pattern.search(text) for pattern in (*_SECRET_PATTERNS, *_EXTRA_SECRET_PATTERNS)):
+        return True
+    return any(
+        _looks_like_high_entropy_secret(match.group(0))
+        for match in _HIGH_ENTROPY_CANDIDATE.finditer(text)
+    )
 _URL_IN_TEXT = re.compile(r"https?://[^\s'\"<>]+")
 _UNIX_LOCAL_PATH = re.compile(
     r"(?<![\w:/])/(?:Users|home|private|var|tmp|opt|mnt|Volumes)/[^\s'\"<>]+"
@@ -90,9 +218,10 @@ def _decoded_path(path: str) -> str:
 
 def _sanitize_path(path: str) -> str:
     decoded = _decoded_path(path)
-    if _TOKEN_PATTERN.search(decoded):
-        return _TOKEN_PATTERN.sub("[redacted]", decoded)
-    return _TOKEN_PATTERN.sub("[redacted]", path)
+    redacted = _redact_secrets(decoded)
+    if redacted != decoded:
+        return redacted
+    return _redact_secrets(path)
 
 
 def sanitize_base_url(url: str | None) -> str:
@@ -169,7 +298,7 @@ def _query_has_secret(query: str) -> bool:
     for key, value in parse_qsl(query, keep_blank_values=True):
         if _is_sensitive_key(key):
             return True
-        if _TOKEN_PATTERN.search(unquote(value)):
+        if _contains_secret(unquote(value)):
             return True
     return False
 
@@ -182,10 +311,10 @@ def _sanitize_url_in_text(url: str) -> str:
     sensitive = bool(parsed.username or parsed.password)
     if not sensitive and parsed.query:
         sensitive = _query_has_secret(parsed.query)
-    if not sensitive and _TOKEN_PATTERN.search(_decoded_path(parsed.path)):
+    if not sensitive and _contains_secret(_decoded_path(parsed.path)):
         sensitive = True
     if not sensitive and parsed.fragment:
-        sensitive = bool(_TOKEN_PATTERN.search(unquote(parsed.fragment)))
+        sensitive = _contains_secret(unquote(parsed.fragment))
     return sanitize_base_url(url) if sensitive else url
 
 
@@ -201,13 +330,13 @@ def _redact_paths_and_tokens(text: str) -> str:
     text = _UNIX_LOCAL_PATH.sub(lambda match: _basename_path(match.group(0)), text)
     text = _WINDOWS_LOCAL_PATH.sub(lambda match: _basename_path(match.group(0)), text)
     text = _PARENT_PATH.sub(lambda match: _basename_path(match.group(0)), text)
-    redacted = _TOKEN_PATTERN.sub("[redacted]", text)
+    redacted = _redact_secrets(text)
     if redacted != text:
         return redacted
     if "%" in text:
         decoded = unquote(text)
-        if _TOKEN_PATTERN.search(decoded):
-            return _TOKEN_PATTERN.sub("[redacted]", decoded)
+        if _contains_secret(decoded):
+            return _redact_secrets(decoded)
     return text
 
 
@@ -259,8 +388,10 @@ def sanitize_nested(value, key: str | None = None):
 
 
 __all__ = [
+    "reset_extra_secret_patterns",
     "sanitize_base_url",
     "sanitize_nested",
     "sanitize_suite_reference",
     "sanitize_text",
+    "set_extra_secret_patterns",
 ]

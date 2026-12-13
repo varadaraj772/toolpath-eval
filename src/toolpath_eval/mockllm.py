@@ -15,7 +15,7 @@ import threading
 import time
 from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any
+from typing import Any, cast
 
 from .loaders import MockStep, Scenario, Suite
 from .runner import (
@@ -325,7 +325,7 @@ class _MockHandler(BaseHTTPRequestHandler):
                     "object": "list",
                     "data": [
                         {
-                            "id": self.server.mock_model,
+                            "id": getattr(self.server, "mock_model", "mock"),
                             "object": "model",
                             "created": 0,
                             "owned_by": "toolpath",
@@ -344,7 +344,8 @@ class _MockHandler(BaseHTTPRequestHandler):
         raw = self.rfile.read(length) if length else b"{}"
         try:
             request = json.loads(raw)
-            payload = self.server.responder(request)
+            responder = cast(Any, self.server).responder
+            payload = responder(request)
         except MockHTTPError as exc:
             self._send(exc.status, {"error": {"message": str(exc)}})
             return

@@ -325,7 +325,7 @@ class BoundedTrajectoryStore:
                 summary.created_at,
                 summary.model,
                 summary.suite_id,
-                _json_dumps(summary.config),
+                _json_dumps(sanitize_nested(summary.config)),
             ),
         )
         self._connection.commit()
@@ -346,7 +346,9 @@ class BoundedTrajectoryStore:
                 trajectory.failure_mode,
                 trajectory.duration_ms,
                 trajectory.usage.total_tokens,
-                trajectory.model_dump_json(),
+                _json_dumps(
+                    sanitize_nested(trajectory.model_dump(mode="json"))
+                ),
             )
             for trajectory in self._buffer
         ]

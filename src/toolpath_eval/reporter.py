@@ -23,6 +23,11 @@ from .assertions import (
     FAILURE_MODE_DESCRIPTIONS,
     FAILURE_MODE_ORDER,
 )
+from .fingerprint import (
+    NON_EVALUATION_CONFIG_KEYS,
+    SCHEMA_VERSION,
+    compute_run_fingerprint,
+)
 from .runner import Trajectory
 from .sanitize import (
     sanitize_base_url,
@@ -45,8 +50,12 @@ _PACKAGES = (
 class RunReport(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    schema_version: int = SCHEMA_VERSION
     run_id: str
     suite_id: str
+    suite_hash: str = ""
+    offline_plan_hash: str = ""
+    run_fingerprint: str = ""
     suite_name: str = ""
     model: str
     base_url: str = ""
@@ -89,11 +98,26 @@ class RunReport(BaseModel):
         self.guard = sanitize_nested(self.guard)
         self.abort_reason = sanitize_text(self.abort_reason)
         self.internal_error = sanitize_text(self.internal_error)
+        self.trajectories = [
+            Trajectory.model_validate(
+                sanitize_nested(trajectory.model_dump(mode="json"))
+            )
+            for trajectory in self.trajectories
+        ]
         return self
 
     @property
     def failure_count(self) -> int:
         return sum(self.failures.values())
+
+    def model_dump(self, *args: Any, **kwargs: Any) -> JSONDict:
+        return sanitize_nested(super().model_dump(*args, **kwargs))
+
+    def model_dump_json(self, *, indent: int | None = None, **kwargs: Any) -> str:
+        payload = self.model_dump(mode="json", **kwargs)
+        return json.dumps(
+            payload, indent=indent, ensure_ascii=False, default=str
+        )
 
 
 def percentile(values: list[float], p: float) -> float:
@@ -139,6 +163,8 @@ def summarize(
     abort_reason: str | None = None,
     internal_error: str | None = None,
     guard: JSONDict | None = None,
+    suite_hash: str = "",
+    offline_plan_hash: str = "",
 ) -> RunReport:
     if not trajectories and not aborted and not internal_error:
         raise ValueError("cannot summarize an empty trajectory list")
@@ -177,13 +203,34 @@ def summarize(
     for trajectory in trajectories:
         trajectory.base_url = sanitize_base_url(trajectory.base_url)
     safe_config = sanitize_nested(config or {})
+    safe_base_url = sanitize_base_url(base_url)
+    trajectories = [
+        Trajectory.model_validate(
+            sanitize_nested(trajectory.model_dump(mode="json"))
+        )
+        for trajectory in trajectories
+    ]
+    fingerprint = compute_run_fingerprint(
+        schema_version=SCHEMA_VERSION,
+        suite_id=suite_id,
+        suite_hash=suite_hash,
+        offline_plan_hash=offline_plan_hash,
+        model=model,
+        profile=profile,
+        base_url=safe_base_url,
+        config=safe_config,
+    )
 
     return RunReport(
+        schema_version=SCHEMA_VERSION,
         run_id=run_id,
         suite_id=suite_id,
+        suite_hash=suite_hash,
+        offline_plan_hash=offline_plan_hash,
+        run_fingerprint=fingerprint,
         suite_name=suite_name,
         model=model,
-        base_url=sanitize_base_url(base_url),
+        base_url=safe_base_url,
         profile=profile,
         started_at=begin.isoformat(),
         finished_at=end.isoformat(),
@@ -237,14 +284,6 @@ def _format_pct_delta(baseline: float, candidate: float) -> str:
     return f"{delta:+.1f}%"
 
 
-_NON_EVALUATION_CONFIG_KEYS = frozenset(
-    {
-        "mean_llm_latency_ms",
-        "suite",
-        "suite_id",
-        "suite_source",
-    }
-)
 _MISSING = object()
 
 
@@ -262,14 +301,39 @@ def compatibility_issues(
     """Return reasons why two reports should not be compared directly.
 
     Every configuration key is evaluation-relevant unless it is explicitly
-    classified as non-evaluation metadata. This means unknown and custom keys
-    are compared by default.
+    classified as non-evaluation metadata. Unknown, custom, nested, and missing
+    keys are compared by default.
     """
 
     issues: list[str] = []
+    if (
+        baseline.schema_version != SCHEMA_VERSION
+        or candidate.schema_version != SCHEMA_VERSION
+    ):
+        issues.append(
+            "unsupported schema version: "
+            f"{baseline.schema_version} vs {candidate.schema_version}; "
+            f"this build supports {SCHEMA_VERSION}"
+        )
     if baseline.suite_id != candidate.suite_id:
         issues.append(
             f"suite mismatch: {baseline.suite_id!r} vs {candidate.suite_id!r}"
+        )
+    if (baseline.suite_hash or candidate.suite_hash) and (
+        baseline.suite_hash != candidate.suite_hash
+    ):
+        issues.append(
+            "suite content hash mismatch: "
+            f"{baseline.suite_hash or '<missing>'} vs "
+            f"{candidate.suite_hash or '<missing>'}"
+        )
+    if (baseline.offline_plan_hash or candidate.offline_plan_hash) and (
+        baseline.offline_plan_hash != candidate.offline_plan_hash
+    ):
+        issues.append(
+            "offline plan hash mismatch: "
+            f"{baseline.offline_plan_hash or '<missing>'} vs "
+            f"{candidate.offline_plan_hash or '<missing>'}"
         )
     if baseline.model != candidate.model:
         issues.append(
@@ -283,9 +347,17 @@ def compatibility_issues(
         issues.append(
             f"scenario count mismatch: {baseline.total} vs {candidate.total}"
         )
+    if (baseline.run_fingerprint or candidate.run_fingerprint) and (
+        baseline.run_fingerprint != candidate.run_fingerprint
+    ):
+        issues.append(
+            "run fingerprint mismatch: "
+            f"{baseline.run_fingerprint or '<missing>'} vs "
+            f"{candidate.run_fingerprint or '<missing>'}"
+        )
     keys = sorted(
         (set(baseline.config) | set(candidate.config))
-        - _NON_EVALUATION_CONFIG_KEYS
+        - NON_EVALUATION_CONFIG_KEYS
     )
     for key in keys:
         before = baseline.config.get(key, _MISSING)
@@ -298,11 +370,11 @@ def compatibility_issues(
     return issues
 
 
-def verdict(
+def _verdict(
     baseline: RunReport,
     candidate: RunReport,
     *,
-    enforce_compatibility: bool = True,
+    enforce_compatibility: bool,
 ) -> str:
     if baseline.aborted or candidate.aborted:
         return "INCONCLUSIVE (aborted run)"
@@ -324,18 +396,26 @@ def verdict(
     return "UNCHANGED"
 
 
-def markdown_diff(
+def verdict(baseline: RunReport, candidate: RunReport) -> str:
+    """Return a compatibility-enforced verdict for ordinary CLI and library use."""
+
+    return _verdict(
+        baseline, candidate, enforce_compatibility=True
+    )
+
+
+def _markdown_diff(
     baseline: RunReport,
     candidate: RunReport,
     *,
-    title: str = "Toolpath regression report",
-    enforce_compatibility: bool = True,
+    title: str,
+    enforce_compatibility: bool,
 ) -> str:
     pass_delta = candidate.pass_rate - baseline.pass_rate
     issues = (
         compatibility_issues(baseline, candidate) if enforce_compatibility else []
     )
-    result = verdict(
+    result = _verdict(
         baseline, candidate, enforce_compatibility=enforce_compatibility
     )
     lines: list[str] = [
@@ -413,7 +493,9 @@ def markdown_diff(
     )
 
     modes: set[str] = set(baseline.failures) | set(candidate.failures)
-    ordered = [mode.value for mode in FAILURE_MODE_ORDER if mode.value in modes]
+    ordered: list[str] = [
+        mode.value for mode in FAILURE_MODE_ORDER if mode.value in modes
+    ]
     ordered.extend(sorted(mode for mode in modes if mode not in ordered))
     for mode in ordered:
         before = baseline.failures.get(mode, 0)
@@ -446,6 +528,38 @@ def markdown_diff(
         lines.append("No task-level changes.")
     lines.append("")
     return "\n".join(lines)
+
+
+def markdown_diff(
+    baseline: RunReport,
+    candidate: RunReport,
+    *,
+    title: str = "Toolpath regression report",
+) -> str:
+    """Render a compatibility-enforced Markdown comparison."""
+
+    return _markdown_diff(
+        baseline,
+        candidate,
+        title=title,
+        enforce_compatibility=True,
+    )
+
+
+def _markdown_diff_unchecked(
+    baseline: RunReport,
+    candidate: RunReport,
+    *,
+    title: str = "Toolpath regression report",
+) -> str:
+    """Internal benchmark-only renderer for intentional fault-injected comparisons."""
+
+    return _markdown_diff(
+        baseline,
+        candidate,
+        title=title,
+        enforce_compatibility=False,
+    )
 
 
 def failure_taxonomy_table(counts: dict[str, int] | None = None) -> str:
@@ -565,7 +679,11 @@ def inspect_trajectory(trajectory: Trajectory, *, max_result_chars: int = 600) -
 def save_report(report: RunReport, path: str | Path) -> Path:
     destination = Path(path)
     destination.parent.mkdir(parents=True, exist_ok=True)
-    destination.write_text(report.model_dump_json(indent=2) + "\n", encoding="utf-8")
+    payload = sanitize_nested(report.model_dump(mode="json"))
+    destination.write_text(
+        json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
     return destination
 
 

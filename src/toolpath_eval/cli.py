@@ -9,9 +9,11 @@ import time
 import uuid
 from collections.abc import Sequence
 from pathlib import Path
+from typing import Any
 
 from . import __version__
 from .assertions import FAILURE_MODE_ORDER
+from .fingerprint import compute_offline_plan_hash, compute_suite_hash
 from .loaders import (
     LoaderError,
     Suite,
@@ -41,7 +43,7 @@ from .reporter import (
     verdict,
 )
 from .runner import OpenAIBackend, run_suite_with_status
-from .sanitize import sanitize_suite_reference
+from .sanitize import sanitize_suite_reference, set_extra_secret_patterns
 
 DEFAULT_SUITE = "scenarios/core_ops.yaml"
 EXIT_ABORTED = 3
@@ -102,6 +104,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Abort when swap grows by this many MiB since run start (default: 256).",
     )
     run.add_argument("--offline", action="store_true", help="Use the scripted mock model.")
+    run.add_argument(
+        "--redact-regex",
+        action="append",
+        default=None,
+        help="Additional regex pattern to redact from reports (repeatable).",
+    )
     run.add_argument(
         "--fault-profile",
         choices=("baseline", "degraded"),
@@ -193,6 +201,11 @@ def _default_run_id() -> str:
 def cmd_run(args: argparse.Namespace) -> int:
     if args.fault_profile == "degraded" and not args.offline:
         raise CLIError("--fault-profile is only valid with --offline")
+    if args.redact_regex:
+        try:
+            set_extra_secret_patterns(args.redact_regex)
+        except ValueError as exc:
+            raise CLIError(str(exc)) from exc
     suite = _resolve_suite(args)
     min_ram = args.min_free_ram_mb if args.min_free_ram_mb > 0 else None
     if min_ram is not None:
@@ -206,6 +219,7 @@ def cmd_run(args: argparse.Namespace) -> int:
 
     profile = "offline-baseline" if args.offline else "live"
     request_timeout = args.request_timeout
+    backend: Any
     if args.offline:
         if args.fault_profile == "degraded":
             profile = "offline-degraded"
@@ -230,6 +244,8 @@ def cmd_run(args: argparse.Namespace) -> int:
             raise CLIError("--fault-profile is only valid with --offline")
 
     run_id = args.run_id or _default_run_id()
+    suite_hash = compute_suite_hash(suite)
+    offline_plan_hash = compute_offline_plan_hash(suite)
     memory_guard = None
     if not args.offline:
         memory_guard = MemoryGuard(
@@ -252,6 +268,8 @@ def cmd_run(args: argparse.Namespace) -> int:
                         suite.source or suite.suite_id, suite.suite_id
                     ),
                     "suite_id": suite.suite_id,
+                    "suite_hash": suite_hash,
+                    "offline_plan_hash": offline_plan_hash,
                     "profile": profile,
                 },
             )
@@ -301,6 +319,8 @@ def cmd_run(args: argparse.Namespace) -> int:
         config={
             "suite": suite.source or suite.suite_id,
             "suite_id": suite.suite_id,
+            "suite_hash": suite_hash,
+            "offline_plan_hash": offline_plan_hash,
             "offline": args.offline,
             "fault_profile": args.fault_profile,
             "max_retries": max_retries,
@@ -316,6 +336,8 @@ def cmd_run(args: argparse.Namespace) -> int:
         abort_reason=outcome.abort_reason,
         internal_error=outcome.internal_error,
         guard=outcome.guard.model_dump(mode="json") if outcome.guard else None,
+        suite_hash=suite_hash,
+        offline_plan_hash=offline_plan_hash,
     )
     destination = save_report(report, args.out)
 
@@ -401,17 +423,19 @@ def cmd_inspect(args: argparse.Namespace) -> int:
         else:
             run_status = ""
         print(f"run: {report.run_id} ({report.total} scenarios){run_status}")
-        for trajectory in report.trajectories:
-            status = "PASS" if trajectory.passed else trajectory.failure_mode
+        for trajectory_item in report.trajectories:
+            status = (
+                "PASS" if trajectory_item.passed else trajectory_item.failure_mode
+            )
             print(
-                f"{trajectory.task_id:<32} {str(status):<28} "
-                f"{trajectory.duration_ms:8.1f} ms"
+                f"{trajectory_item.task_id:<32} {str(status):<28} "
+                f"{trajectory_item.duration_ms:8.1f} ms"
             )
         return 0
-    trajectory = next(
+    selected = next(
         (item for item in report.trajectories if item.task_id == args.task), None
     )
-    if trajectory is None:
+    if selected is None:
         known = ", ".join(item.task_id for item in report.trajectories[:8])
         raise CLIError(f"task not found: {args.task}. Known tasks include: {known}")
     if report.aborted:
@@ -425,9 +449,9 @@ def cmd_inspect(args: argparse.Namespace) -> int:
             file=sys.stderr if args.json else sys.stdout,
         )
     if args.json:
-        print(trajectory.model_dump_json(indent=2))
+        print(selected.model_dump_json(indent=2))
     else:
-        print(inspect_trajectory(trajectory))
+        print(inspect_trajectory(selected))
     return 0
 
 

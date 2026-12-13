@@ -26,6 +26,7 @@ from openai import (
     OpenAI,
     RateLimitError,
 )
+from openai.types.chat import ChatCompletionMessageFunctionToolCall
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from .loaders import Scenario
@@ -173,6 +174,8 @@ class OpenAIBackend:
         content = _coerce_content(message.content)
         calls: list[RawToolCall] = []
         for index, call in enumerate(message.tool_calls or []):
+            if not isinstance(call, ChatCompletionMessageFunctionToolCall):
+                continue
             arguments = call.function.arguments
             if not isinstance(arguments, str):
                 arguments = json.dumps(arguments, sort_keys=True)
@@ -355,6 +358,15 @@ class Trajectory(BaseModel):
     @property
     def total_tokens(self) -> int:
         return self.usage.total_tokens
+
+    def model_dump(self, *args: Any, **kwargs: Any) -> JSONDict:
+        return sanitize_nested(super().model_dump(*args, **kwargs))
+
+    def model_dump_json(self, *, indent: int | None = None, **kwargs: Any) -> str:
+        payload = self.model_dump(mode="json", **kwargs)
+        return json.dumps(
+            payload, indent=indent, ensure_ascii=False, default=str
+        )
 
 
 class SuiteRunStatus(BaseModel):
@@ -703,7 +715,13 @@ def run_suite_with_status(
                 failure_detail=f"runner error: {message}",
             )
         if store is not None:
-            store.add(trajectory)
+            try:
+                store.add(trajectory)
+            except Exception as exc:
+                internal_error = (
+                    f"PersistenceError: {type(exc).__name__}: {exc}"
+                )
+                break
         trajectories.append(trajectory)
         if progress is not None:
             progress(scenario, trajectory)
@@ -715,7 +733,13 @@ def run_suite_with_status(
                 break
 
     if store is not None:
-        store.flush()
+        try:
+            store.flush()
+        except Exception as exc:
+            if internal_error is None:
+                internal_error = (
+                    f"PersistenceError: {type(exc).__name__}: {exc}"
+                )
     return SuiteRunStatus(
         trajectories=trajectories,
         aborted=aborted,

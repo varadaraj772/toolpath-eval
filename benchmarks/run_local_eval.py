@@ -26,6 +26,10 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT / "src") not in sys.path:
     sys.path.insert(0, str(ROOT / "src"))
 
+from toolpath_eval.fingerprint import (  # noqa: E402
+    compute_offline_plan_hash,
+    compute_suite_hash,
+)
 from toolpath_eval.loaders import Suite, load_suite  # noqa: E402
 from toolpath_eval.memory import (  # noqa: E402
     DEFAULT_MAX_SWAP_GROWTH_MB,
@@ -45,8 +49,8 @@ from toolpath_eval.mockllm import (  # noqa: E402
     SuiteResponder,
 )
 from toolpath_eval.reporter import (  # noqa: E402
+    _markdown_diff_unchecked,
     environment_snapshot,
-    markdown_diff,
     summarize,
 )
 from toolpath_eval.runner import (  # noqa: E402
@@ -54,7 +58,11 @@ from toolpath_eval.runner import (  # noqa: E402
     run_suite,
     run_suite_with_status,
 )
-from toolpath_eval.sanitize import sanitize_suite_reference  # noqa: E402
+from toolpath_eval.sanitize import (  # noqa: E402
+    sanitize_nested,
+    sanitize_suite_reference,
+    set_extra_secret_patterns,
+)
 
 SUITE_PATH = ROOT / "scenarios" / "core_ops.yaml"
 DEFAULT_OUT = ROOT / "benchmarks" / "results.json"
@@ -72,6 +80,8 @@ def _run_offline_profile(
     responder = SuiteResponder(
         suite, faults=faults, timeout_delay_s=timeout_delay_s
     )
+    suite_hash = compute_suite_hash(suite)
+    offline_plan_hash = compute_offline_plan_hash(suite)
     with MockOpenAIServer(responder) as server:
         backend = OpenAIBackend(server.base_url)
         backend.profile = "offline-degraded" if faults else "offline-baseline"
@@ -101,6 +111,8 @@ def _run_offline_profile(
             "faults": faults,
             "request_timeout_s": request_timeout_s,
         },
+        suite_hash=suite_hash,
+        offline_plan_hash=offline_plan_hash,
     )
     return report
 
@@ -111,6 +123,8 @@ def run_offline(args: argparse.Namespace) -> dict:
         if args.limit < 1:
             raise SystemExit("--limit must be at least 1")
         suite = suite.model_copy(update={"scenarios": suite.scenarios[: args.limit]})
+    suite_hash = compute_suite_hash(suite)
+    offline_plan_hash = compute_offline_plan_hash(suite)
     status = preflight(args.min_free_ram_mb)
     print(
         f"RAM pre-flight: {status.available_mb:.0f} MB free "
@@ -159,8 +173,8 @@ def run_offline(args: argparse.Namespace) -> dict:
 
     diff_markdown = None
     if "baseline" in runs and "degraded" in runs:
-        diff_markdown = markdown_diff(
-            runs["baseline"], runs["degraded"], enforce_compatibility=False
+        diff_markdown = _markdown_diff_unchecked(
+            runs["baseline"], runs["degraded"]
         )
         print(diff_markdown)
 
@@ -174,6 +188,8 @@ def run_offline(args: argparse.Namespace) -> dict:
             "source": sanitize_suite_reference(
                 suite.source or args.suite, suite.suite_id
             ),
+            "hash": suite_hash,
+            "offline_plan_hash": offline_plan_hash,
             "scenarios": len(suite.scenarios),
         },
         "environment": {
@@ -265,6 +281,8 @@ def run_live(args: argparse.Namespace) -> dict:
         abort_reason=outcome.abort_reason,
         internal_error=outcome.internal_error,
         guard=outcome.guard.model_dump(mode="json") if outcome.guard else None,
+        suite_hash=compute_suite_hash(suite),
+        offline_plan_hash=compute_offline_plan_hash(suite),
     )
     if outcome.aborted:
         print(f"ABORTED: {outcome.abort_reason}")
@@ -288,6 +306,8 @@ def run_live(args: argparse.Namespace) -> dict:
             "source": sanitize_suite_reference(
                 suite.source or args.suite, suite.suite_id
             ),
+            "hash": compute_suite_hash(suite),
+            "offline_plan_hash": compute_offline_plan_hash(suite),
             "scenarios": len(scenarios),
         },
         "environment": {
@@ -332,8 +352,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--max-swap-percent", type=float, default=DEFAULT_MAX_SWAP_PERCENT
     )
+    parser.add_argument("--max-swap-growth-mb", type=float, default=DEFAULT_MAX_SWAP_GROWTH_MB)
     parser.add_argument(
-        "--max-swap-growth-mb", type=float, default=DEFAULT_MAX_SWAP_GROWTH_MB
+        "--redact-regex",
+        action="append",
+        default=None,
+        help="Additional regex pattern to redact from results (repeatable).",
     )
     parser.add_argument("--no-degraded", action="store_true")
     parser.add_argument("--out", type=Path, default=DEFAULT_OUT)
@@ -342,12 +366,17 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    if args.redact_regex:
+        set_extra_secret_patterns(args.redact_regex)
     result = run_offline(args) if args.offline else run_live(args)
     destination = Path(args.out)
     destination.parent.mkdir(parents=True, exist_ok=True)
     import json
 
-    destination.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+    destination.write_text(
+        json.dumps(sanitize_nested(result), indent=2) + "\n",
+        encoding="utf-8",
+    )
     print(f"wrote {destination}")
     return 0
 

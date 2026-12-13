@@ -21,6 +21,11 @@ from .assertions import (
     assert_tool_called,
     evaluate,
 )
+from .fingerprint import (
+    SCHEMA_VERSION,
+    compute_offline_plan_hash,
+    compute_suite_hash,
+)
 from .loaders import Scenario, Suite, load_packaged_suite, load_suite
 from .memory import (
     MemoryGuard,
@@ -38,10 +43,12 @@ from .runner import (
 )
 from .sandbox import Sandbox, SandboxConfig, SandboxState, ToolSpec
 from .sanitize import (
+    reset_extra_secret_patterns,
     sanitize_base_url,
     sanitize_nested,
     sanitize_suite_reference,
     sanitize_text,
+    set_extra_secret_patterns,
 )
 
 __all__ = [
@@ -58,6 +65,7 @@ __all__ = [
     "SandboxConfig",
     "SandboxState",
     "Scenario",
+    "SCHEMA_VERSION",
     "Suite",
     "SuiteRunStatus",
     "ToolSpec",
@@ -70,12 +78,16 @@ __all__ = [
     "assert_pydantic_output",
     "assert_state_matches",
     "assert_tool_called",
+    "compute_offline_plan_hash",
+    "compute_suite_hash",
     "evaluate",
     "load_packaged_suite",
     "load_suite",
     "run_suite_with_status",
+    "reset_extra_secret_patterns",
     "sanitize_base_url",
     "sanitize_nested",
     "sanitize_suite_reference",
     "sanitize_text",
+    "set_extra_secret_patterns",
 ]

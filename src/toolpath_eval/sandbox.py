@@ -327,7 +327,11 @@ def _annotation_for(schema: JSONDict) -> Any:
         return bool
     if kind == "array":
         item = schema.get("items")
-        return list[_annotation_for(item)] if isinstance(item, dict) else list[Any]
+        return (
+            list[_annotation_for(item)]  # type: ignore[misc]
+            if isinstance(item, dict)
+            else list[Any]
+        )
     if kind == "object" and isinstance(schema.get("properties"), dict):
         return build_pydantic_model("Nested", schema)
     if kind == "object":
@@ -365,7 +369,7 @@ def build_pydantic_model(
     valid_name = "".join(ch if ch.isalnum() or ch == "_" else "_" for ch in name) or "Model"
     if valid_name[0].isdigit():
         valid_name = f"M_{valid_name}"
-    return create_model(  # type: ignore[call-overload]
+    return create_model(
         valid_name,
         __config__=ConfigDict(extra=extra),
         **fields,
@@ -627,23 +631,45 @@ class Sandbox:
     def _dump_database(self, path: Path) -> list[JSONDict]:
         connection = sqlite3.connect(path)
         try:
-            tables = connection.execute(
-                "SELECT name FROM sqlite_master WHERE type='table' "
-                "AND name NOT LIKE 'sqlite_%' ORDER BY name"
+            objects = connection.execute(
+                "SELECT type, name, tbl_name, sql FROM sqlite_master "
+                "WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name"
             ).fetchall()
             dumped: list[JSONDict] = []
-            for (table_name,) in tables:
-                escaped = str(table_name).replace('"', '""')
-                cursor = connection.execute(f'SELECT * FROM "{escaped}"')
-                columns = [description[0] for description in cursor.description or []]
-                rows = [
-                    dict(zip(columns, row, strict=False))
-                    for row in cursor.fetchall()
-                ]
-                rows.sort(
-                    key=lambda row: json.dumps(row, sort_keys=True, default=str)
-                )
-                dumped.append({"name": table_name, "columns": columns, "rows": rows})
+            for object_type, name, table_name, sql in objects:
+                if object_type == "table":
+                    escaped = str(name).replace('"', '""')
+                    cursor = connection.execute(f'SELECT * FROM "{escaped}"')
+                    columns = [
+                        description[0] for description in cursor.description or []
+                    ]
+                    rows = [
+                        dict(zip(columns, row, strict=False))
+                        for row in cursor.fetchall()
+                    ]
+                    rows.sort(
+                        key=lambda row: json.dumps(
+                            row, sort_keys=True, default=str
+                        )
+                    )
+                    dumped.append(
+                        {
+                            "type": "table",
+                            "name": name,
+                            "columns": columns,
+                            "rows": rows,
+                            "sql": sql,
+                        }
+                    )
+                else:
+                    dumped.append(
+                        {
+                            "type": object_type,
+                            "name": name,
+                            "table": table_name,
+                            "sql": sql,
+                        }
+                    )
             return dumped
         finally:
             connection.close()

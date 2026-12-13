@@ -293,6 +293,44 @@ def test_internal_error_is_not_recorded_as_agent_failure(suite, tmp_path):
     assert trajectories == []
 
 
+def test_persistence_failure_returns_status_and_preserves_completed(
+    suite, tmp_path
+):
+    real_store = BoundedTrajectoryStore(
+        tmp_path / "persistence.sqlite3", batch_size=1
+    )
+
+    class FailSecondAdd:
+        def __init__(self, store):
+            self.store = store
+            self.calls = 0
+
+        def add(self, trajectory):
+            self.calls += 1
+            if self.calls == 2:
+                raise OSError("simulated persistence failure")
+            self.store.add(trajectory)
+
+        def flush(self):
+            self.store.flush()
+
+    try:
+        outcome = run_suite_with_status(
+            suite.scenarios[:2],
+            ScriptedBackend(suite),
+            "mock",
+            "persistence-failure",
+            store=FailSecondAdd(real_store),
+        )
+        assert outcome.aborted is False
+        assert outcome.completed == 1
+        assert outcome.internal_error is not None
+        assert "PersistenceError" in outcome.internal_error
+        assert real_store.count() == 1
+    finally:
+        real_store.close()
+
+
 def test_summarize_allows_empty_aborted_run(suite):
     report = summarize(
         [],

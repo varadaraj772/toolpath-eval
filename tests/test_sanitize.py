@@ -5,13 +5,15 @@ from datetime import datetime, timezone
 
 from toolpath_eval.memory import BoundedTrajectoryStore, RunSummary
 from toolpath_eval.mockllm import ScriptedBackend
-from toolpath_eval.reporter import load_report, summarize
+from toolpath_eval.reporter import load_report, save_report, summarize
 from toolpath_eval.runner import ToolCallRecord, Trajectory, run_suite
 from toolpath_eval.sanitize import (
+    reset_extra_secret_patterns,
     sanitize_base_url,
     sanitize_nested,
     sanitize_suite_reference,
     sanitize_text,
+    set_extra_secret_patterns,
 )
 
 
@@ -63,6 +65,72 @@ def test_sanitize_text_preserves_normal_text_and_public_urls():
     assert "sk-ABCDEFGH1234" not in redacted
     assert "/Users/alice" not in redacted
     assert "file.txt" in redacted
+
+
+def test_sanitize_expanded_secret_patterns():
+    text = (
+        "github=ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ012345 "
+        "aws=AKIAABCDEFGHIJKLMNOP "
+        "jwt=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ0ZXN0In0.signature123456 "
+        "auth=Bearer abcdefghijklmnop"
+    )
+    redacted = sanitize_text(text)
+    assert "ghp_" not in redacted
+    assert "AKIA" not in redacted
+    assert "eyJhbGci" not in redacted
+    assert "abcdefghijklmnop" not in redacted
+    assert "Bearer [redacted]" in redacted
+
+
+def test_custom_redaction_patterns():
+    set_extra_secret_patterns([r"CUSTOM-[0-9]{6}"])
+    try:
+        redacted = sanitize_text("value=CUSTOM-123456")
+        assert "CUSTOM-123456" not in redacted
+        assert redacted == "value=[redacted]"
+        nested = sanitize_nested({"note": "value=CUSTOM-654321"})
+        assert nested["note"] == "value=[redacted]"
+    finally:
+        reset_extra_secret_patterns()
+
+
+def test_high_entropy_unknown_secret_is_redacted():
+    secret = "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
+    redacted = sanitize_text(f"unknown={secret}")
+    assert secret not in redacted
+    assert redacted == "unknown=[redacted]"
+
+
+def test_legitimate_task_identifiers_are_not_redacted():
+    for value in ("api-health-triage", "api-retry-recovery", "sk-health-triage"):
+        assert sanitize_text(value) == value
+
+
+def test_modern_provider_key_formats_are_redacted():
+    keys = (
+        "sk-proj-" + "A" * 40,
+        "sk-svcacct-" + "b" * 40,
+        "sk-ant-api03-" + "c" * 40,
+        "sk-admin-" + "d" * 40,
+    )
+    for key in keys:
+        redacted = sanitize_text(f"key={key}")
+        assert key not in redacted
+        assert redacted == "key=[redacted]"
+
+
+def test_generic_assignment_secret_detection_and_allowlists():
+    assert sanitize_text('api_key = "hunter2hunter2"') == (
+        'api_key = "[redacted]"'
+    )
+    assert sanitize_text("password: abcdefghijklmnop") == (
+        "password: [redacted]"
+    )
+    assert sanitize_text("token = ${TOKEN}") == "token = ${TOKEN}"
+    assert sanitize_text("token = {{ vault_token }}") == (
+        "token = {{ vault_token }}"
+    )
+    assert sanitize_text("token_version = v1.2.3") == "token_version = v1.2.3"
 
 
 def test_sanitize_nested_redacts_nested_config_and_sensitive_keys():
@@ -154,6 +222,92 @@ def test_report_loading_sanitizes_nested_config(suite, tmp_path):
     assert loaded.config["suite"] == "core_ops.yaml"
     assert loaded.config["nested"]["base_url"] == "http://host/v1"
     assert loaded.config["items"][0]["token"] == "[redacted]"
+
+
+def test_save_report_sanitizes_post_validation_mutation(suite, tmp_path):
+    secret = "sk-ABCDEFGH1234"
+    trajectory = run_suite(
+        [suite.scenarios[0]], ScriptedBackend(suite), "mock", "post-mutation"
+    )[0]
+    report = summarize(
+        [trajectory],
+        run_id="post-mutation",
+        suite_id=suite.suite_id,
+        model="mock",
+    )
+    report.config["nested"] = {
+        "token": secret,
+        "path": "/Users/alice/private/file.txt",
+    }
+    report.trajectories[0].messages = [
+        {"role": "tool", "content": f"token={secret}"}
+    ]
+    path = tmp_path / "post-mutation.json"
+    save_report(report, path)
+    serialized = path.read_text(encoding="utf-8")
+    assert secret not in serialized
+    assert "/Users/alice" not in serialized
+
+
+def test_trajectory_direct_dump_sanitizes_after_mutation():
+    secret = "sk-ABCDEFGH1234"
+    trajectory = Trajectory(
+        task_id="direct-dump",
+        run_id="direct-dump",
+        model="mock",
+        started_at=datetime.now(timezone.utc).isoformat(),
+    )
+    trajectory.messages = [
+        {"role": "tool", "content": f"token={secret} path=/Users/alice/private"}
+    ]
+    serialized = trajectory.model_dump_json()
+    assert secret not in serialized
+    assert "/Users/alice" not in serialized
+
+
+def test_report_direct_dump_sanitizes_after_mutation(suite):
+    secret = "sk-ABCDEFGH1234"
+    trajectory = run_suite(
+        [suite.scenarios[0]], ScriptedBackend(suite), "mock", "direct-report"
+    )[0]
+    report = summarize(
+        [trajectory],
+        run_id="direct-report",
+        suite_id=suite.suite_id,
+        model="mock",
+    )
+    report.config["nested"] = {"token": secret}
+    report.trajectories[0].messages = [
+        {"role": "tool", "content": f"token={secret}"}
+    ]
+    serialized = report.model_dump_json()
+    assert secret not in serialized
+
+
+def test_store_sanitizes_post_validation_mutation(tmp_path):
+    secret = "sk-ABCDEFGH1234"
+    trajectory = Trajectory(
+        task_id="post-mutation",
+        run_id="post-mutation",
+        model="mock",
+        started_at=datetime.now(timezone.utc).isoformat(),
+    )
+    trajectory.messages = [
+        {"role": "tool", "content": f"token={secret} path=/Users/alice/private"}
+    ]
+    path = tmp_path / "post-mutation.sqlite3"
+    with BoundedTrajectoryStore(path, batch_size=1) as store:
+        store.add(trajectory)
+        store.flush()
+    connection = sqlite3.connect(path)
+    try:
+        payload = connection.execute(
+            "SELECT payload_json FROM trajectories"
+        ).fetchone()[0]
+    finally:
+        connection.close()
+    assert secret not in payload
+    assert "/Users/alice" not in payload
 
 
 def test_sqlite_metadata_sanitizes_nested_config(tmp_path):
