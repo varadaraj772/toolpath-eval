@@ -565,7 +565,7 @@ Observed in this build:
 - `ruff check`: all checks passed.
 - `mypy`: no issues in 11 source files.
 - `pip check`: no broken requirements.
-- `pytest`: 120 passed in about 3.8 seconds on Python 3.12.13.
+- `pytest`: 139 passed in about 3.9 seconds on Python 3.12.13.
 - Coverage: 90.10% total, above the 85% gate.
 - Offline benchmark: 30 trajectories in about 1.0 second.
 - Repeat benchmark: median pass rate and per-task consistency reported separately for
@@ -663,12 +663,17 @@ toolpath-eval/
   across Python 3.10 to 3.13.
 - `benchmarks/repeat_eval.py` repeats deterministic offline scripted executions through
   the local mock server. Its statistics describe scripted replay stability, not
-  live-model reliability. It rejects repeats that used different suite content, offline
-  plans, or evaluation configuration. A task is consistent only when it appears exactly
-  once in every repeat and every observation has the same pass/fail outcome; missing or
-  duplicated tasks make the repeat inconsistent. Extended scenarios cover prompt
-  injection, tool avoidance, ambiguity, user correction, and idempotency; parallel
-  tool-call execution is covered by a focused runner test.
+  live-model reliability. It verifies each report's sanitized report hash and suite
+  identity, then rejects repeats that used different suite content, offline plans, or
+  evaluation configuration. Both `baseline` and `degraded` reports must carry
+  `report_hash`, `suite_id`, `suite_hash`, and `offline_plan_hash`; repeat-result files
+  from older builds that lack these fields are rejected and must be regenerated.
+  Report files loaded directly by `load_report()` remain legacy-compatible when they
+  omit `report_hash`. A task is consistent only when it appears exactly once in every
+  repeat and every observation has the same pass/fail outcome; missing or duplicated
+  tasks make the repeat inconsistent. Extended scenarios cover prompt injection, tool
+  avoidance, ambiguity, user correction, and idempotency; parallel tool-call execution
+  is covered by a focused runner test.
 - Offline token counts are estimates. Live counts prefer the endpoint's `usage` object.
 - `publish` is intentionally manual. Nothing in the framework uploads artifacts on its
   own.

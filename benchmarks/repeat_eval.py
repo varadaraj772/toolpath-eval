@@ -11,6 +11,7 @@ offline plan, and configuration.
 from __future__ import annotations
 
 import argparse
+import hmac
 import json
 import statistics
 import subprocess
@@ -23,7 +24,11 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT / "src") not in sys.path:
     sys.path.insert(0, str(ROOT / "src"))
 
-from toolpath_eval.fingerprint import evaluation_config  # noqa: E402
+from toolpath_eval.fingerprint import (  # noqa: E402
+    REPORT_HASH_FIELD,
+    compute_report_hash,
+    evaluation_config,
+)
 
 DEFAULT_OUT = ROOT / "benchmarks" / "repeat_results.json"
 BENCHMARK = ROOT / "benchmarks" / "run_local_eval.py"
@@ -56,33 +61,102 @@ def iqr(values: list[float]) -> list[float]:
     ]
 
 
-def _identity(result: dict[str, Any]) -> dict[str, Any]:
-    suite = result.get("suite") or {}
-    runs = result.get("runs") or {}
-    suite_hash = suite.get("hash")
-    offline_plan_hash = suite.get("offline_plan_hash")
-    if not suite_hash or not offline_plan_hash:
+def _identity(result: dict[str, Any], run_index: int = 1) -> dict[str, Any]:
+    if not isinstance(result, dict):
         raise ValueError(
-            "benchmark result is missing suite_hash or offline_plan_hash"
+            f"repeat run {run_index}: result must be a JSON object"
         )
+    suite = result.get("suite")
+    if not isinstance(suite, dict):
+        raise ValueError(f"repeat run {run_index}: missing suite block")
+    suite_id = suite.get("id")
+    if not suite_id:
+        raise ValueError(f"repeat run {run_index}: suite block is missing suite_id")
+    suite_hash = suite.get("hash")
+    if not suite_hash:
+        raise ValueError(f"repeat run {run_index}: suite block is missing suite_hash")
+    offline_plan_hash = suite.get("offline_plan_hash")
+    if not offline_plan_hash:
+        raise ValueError(
+            f"repeat run {run_index}: suite block is missing offline_plan_hash"
+        )
+
+    runs = result.get("runs")
+    if not isinstance(runs, dict):
+        raise ValueError(f"repeat run {run_index}: missing runs block")
+
     configs: dict[str, Any] = {}
     report_hashes: dict[str, list[Any]] = {}
     for name in ("baseline", "degraded"):
         report = runs.get(name)
         if not isinstance(report, dict):
-            continue
-        configs[name] = evaluation_config(report.get("config") or {})
-        report_hashes[name] = [
-            report.get("suite_hash"),
-            report.get("offline_plan_hash"),
-        ]
-        expected = [suite_hash, offline_plan_hash]
-        if report_hashes[name] != expected:
+            raise ValueError(f"repeat run {run_index}: missing {name} report")
+
+        stored_hash = report.get(REPORT_HASH_FIELD)
+        if not isinstance(stored_hash, str) or not stored_hash:
             raise ValueError(
-                f"{name} report identity does not match the suite block"
+                f"repeat run {run_index}: {name} report is missing report_hash"
             )
+        if len(stored_hash) != 64 or any(
+            char not in "0123456789abcdef" for char in stored_hash
+        ):
+            raise ValueError(
+                f"repeat run {run_index}: {name} report_hash is not a valid "
+                "SHA-256 hex digest"
+            )
+        expected_hash = compute_report_hash(report)
+        if not hmac.compare_digest(stored_hash, expected_hash):
+            raise ValueError(
+                f"repeat run {run_index}: {name} report_hash does not match "
+                "its content"
+            )
+
+        report_suite_id = report.get("suite_id")
+        if not report_suite_id:
+            raise ValueError(
+                f"repeat run {run_index}: {name} report is missing suite_id"
+            )
+        if report_suite_id != suite_id:
+            raise ValueError(
+                f"repeat run {run_index}: {name} suite_id "
+                f"{report_suite_id!r} does not match suite block {suite_id!r}"
+            )
+
+        report_suite_hash = report.get("suite_hash")
+        if not report_suite_hash:
+            raise ValueError(
+                f"repeat run {run_index}: {name} report is missing suite_hash"
+            )
+        if report_suite_hash != suite_hash:
+            raise ValueError(
+                f"repeat run {run_index}: {name} suite_hash does not match "
+                "the suite block"
+            )
+
+        report_plan_hash = report.get("offline_plan_hash")
+        if not report_plan_hash:
+            raise ValueError(
+                f"repeat run {run_index}: {name} report is missing "
+                "offline_plan_hash"
+            )
+        if report_plan_hash != offline_plan_hash:
+            raise ValueError(
+                f"repeat run {run_index}: {name} offline_plan_hash does not "
+                "match the suite block"
+            )
+
+        report_config = report.get("config")
+        if report_config is None:
+            report_config = {}
+        if not isinstance(report_config, dict):
+            raise ValueError(
+                f"repeat run {run_index}: {name} report config is not an object"
+            )
+        configs[name] = evaluation_config(report_config)
+        report_hashes[name] = [report_suite_hash, report_plan_hash]
+
     return {
-        "suite_id": suite.get("id"),
+        "suite_id": suite_id,
         "suite_hash": suite_hash,
         "offline_plan_hash": offline_plan_hash,
         "scenarios": suite.get("scenarios"),
@@ -236,7 +310,10 @@ def _mode_statistics(reports: list[dict[str, Any]], mode: str) -> dict[str, Any]
 def aggregate_runs(results: list[dict[str, Any]]) -> dict[str, Any]:
     if not results:
         raise ValueError("at least one benchmark result is required")
-    identities = [_identity(result) for result in results]
+    identities = [
+        _identity(result, run_index)
+        for run_index, result in enumerate(results, start=1)
+    ]
     first = identities[0]
     first_key = _identity_key(first)
     for index, identity in enumerate(identities[1:], start=2):
