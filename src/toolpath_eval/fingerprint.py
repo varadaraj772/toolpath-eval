@@ -22,6 +22,9 @@ NON_EVALUATION_CONFIG_KEYS = frozenset(
 )
 
 
+REPORT_HASH_FIELD = "report_hash"
+
+
 def canonical_json(value: Any) -> str:
     return json.dumps(
         value,
@@ -106,11 +109,35 @@ def compute_run_fingerprint(
     )
 
 
+def compute_report_hash(report: dict[str, Any]) -> str:
+    """Hash a sanitized report payload.
+
+    The hash covers the canonical report content and excludes the hash field
+    itself. It detects accidental or unreviewed edits to a stored report; it is
+    not a signature and does not prove who produced the report.
+    """
+
+    payload = {
+        key: value
+        for key, value in report.items()
+        if key != REPORT_HASH_FIELD
+    }
+    return sha256_json(
+        {
+            "kind": "toolpath-run-report",
+            "schema_version": SCHEMA_VERSION,
+            "report": payload,
+        }
+    )
+
+
 __all__ = [
     "NON_EVALUATION_CONFIG_KEYS",
+    "REPORT_HASH_FIELD",
     "SCHEMA_VERSION",
     "canonical_json",
     "compute_offline_plan_hash",
+    "compute_report_hash",
     "compute_run_fingerprint",
     "compute_suite_hash",
     "evaluation_config",

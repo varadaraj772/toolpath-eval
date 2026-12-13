@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 import re
 from collections import Counter
@@ -28,14 +29,31 @@ _SECRET_PATTERNS = (
 _BEARER_PATTERN = re.compile(
     r"(?i)\b(bearer)\s+[A-Za-z0-9._~+/-]{10,}=*"
 )
-_GENERIC_ASSIGNMENT_KEY = (
-    r"(?:api[_-]?key|access[_-]?key|secret[_-]?key|client[_-]?secret|"
-    r"access[_-]?token|auth[_-]?token|refresh[_-]?token|id[_-]?token|"
-    r"password|passwd|credential|creds|secret|token)"
+_AUTH_SCHEME_PATTERN = re.compile(
+    r"(?i)\b(authorization\s*[:=]\s*)(?:basic|digest)\s+[A-Za-z0-9._~+/-]{4,}=*"
 )
-_GENERIC_ASSIGNMENT_PATTERN = re.compile(
-    r"(?i)\b(" + _GENERIC_ASSIGNMENT_KEY + r")\b"
-    r"([ \t]*[:=][ \t]*)(['\"]?)([A-Za-z0-9_./+=-]{10,150})\3"
+_ASSIGNMENT_KEY = (
+    r"(?:private[._-]?key|privatekey|client[._-]?secret|clientsecret|"
+    r"access[._-]?token|accesstoken|auth[._-]?token|authtoken|"
+    r"refresh[._-]?token|refreshtoken|id[._-]?token|idtoken|"
+    r"api[._-]?key|apikey|access[._-]?key|accesskey|"
+    r"secret[._-]?key|secretkey|authorization|credentials?|"
+    r"password|passwd|credential|creds|secret|token|bearer|auth)"
+)
+_KEY_PREFIX = r"(?:(?:[A-Za-z0-9]+)[._-])*"
+_KEY_EXPRESSION = r"\\*[\"']?" + _KEY_PREFIX + _ASSIGNMENT_KEY + r"\\*[\"']?"
+_SEPARATOR = r"\s*[:=]\s*"
+_QUOTED_ASSIGNMENT_PATTERN = re.compile(
+    r"(?i)(?<![A-Za-z0-9_])(?P<prefix>" + _KEY_EXPRESSION + _SEPARATOR + r")"
+    r"(?P<quote>\\*[\"'])(?P<value>.*?)(?P=quote)"
+)
+_BARE_ASSIGNMENT_PATTERN = re.compile(
+    r"(?i)(?<![A-Za-z0-9_])(?P<prefix>" + _KEY_EXPRESSION + _SEPARATOR + r")"
+    r"(?P<value>(?![\\\"'])[^\s,;&)\]}]+)"
+)
+_ENCODED_TOKEN = re.compile(
+    r"(?<![A-Za-z0-9._~%-])[A-Za-z0-9._~%-]*(?:%[0-9A-Fa-f]{2})+"
+    r"[A-Za-z0-9._~%-]*"
 )
 _HIGH_ENTROPY_CANDIDATE = re.compile(
     r"(?<![A-Za-z0-9_-])[A-Za-z0-9_-]{32,128}(?![A-Za-z0-9_-])"
@@ -91,25 +109,56 @@ def _looks_like_high_entropy_secret(value: str) -> bool:
     return _entropy(value) >= 4.5
 
 
-def _looks_like_assignment_secret(value: str) -> bool:
+_LITERAL_VALUES = frozenset(
+    {
+        "",
+        "true",
+        "false",
+        "null",
+        "none",
+        "undefined",
+        "nil",
+        "~",
+        "bearer",
+        "basic",
+        "digest",
+    }
+)
+_PLACEHOLDER_PATTERN = re.compile(
+    r"^(?:\$\{[^}]*\}|\{\{[^}]*\}\}|<[^>]*>|"
+    r"%[A-Za-z_][A-Za-z0-9_]*%|\$[A-Za-z_][A-Za-z0-9_]*|"
+    r"env:[A-Za-z_][A-Za-z0-9_]*)$"
+)
+_TRAILING_PUNCTUATION = re.compile(r"[.,;:!?]+$")
+
+
+def _is_placeholder_or_literal(value: str) -> bool:
     candidate = value.strip()
-    if len(candidate) < 10:
-        return False
-    if candidate.lower() in {"true", "false", "null", "none", "undefined"}:
-        return False
-    if candidate.startswith(("${", "{{", "%", "$")):
-        return False
-    if re.fullmatch(r"[0-9a-fA-F-]{36}", candidate):
-        return False
-    return not re.fullmatch(r"v?\d+(?:\.\d+)+", candidate)
+    if candidate.lower() in _LITERAL_VALUES:
+        return True
+    if candidate.startswith("[redacted"):
+        return True
+    return bool(_PLACEHOLDER_PATTERN.fullmatch(candidate))
 
 
-def _replace_generic_assignment(match: re.Match[str]) -> str:
-    value = match.group(4)
-    if not _looks_like_assignment_secret(value):
+def _replace_quoted_assignment(match: re.Match[str]) -> str:
+    if _is_placeholder_or_literal(match.group("value")):
         return match.group(0)
-    quote = match.group(3)
-    return f"{match.group(1)}{match.group(2)}{quote}[redacted]{quote}"
+    quote = match.group("quote")
+    return f"{match.group('prefix')}{quote}[redacted]{quote}"
+
+
+def _replace_bare_assignment(match: re.Match[str]) -> str:
+    value = match.group("value")
+    if not value.strip(".,;:!?"):
+        return match.group(0)
+    if value.startswith(("${", "{{")):
+        return match.group(0)
+    if _is_placeholder_or_literal(value):
+        return match.group(0)
+    trailing_match = _TRAILING_PUNCTUATION.search(value)
+    trailing = trailing_match.group(0) if trailing_match else ""
+    return f"{match.group('prefix')}[redacted]{trailing}"
 
 
 def _replace_high_entropy(match: re.Match[str]) -> str:
@@ -119,23 +168,31 @@ def _replace_high_entropy(match: re.Match[str]) -> str:
 
 def _redact_secrets(text: str) -> str:
     text = _BEARER_PATTERN.sub(r"\1 [redacted]", text)
-    text = _GENERIC_ASSIGNMENT_PATTERN.sub(_replace_generic_assignment, text)
+    text = _AUTH_SCHEME_PATTERN.sub(r"\1[redacted]", text)
+    text = _QUOTED_ASSIGNMENT_PATTERN.sub(_replace_quoted_assignment, text)
+    text = _BARE_ASSIGNMENT_PATTERN.sub(_replace_bare_assignment, text)
     for pattern in (*_SECRET_PATTERNS, *_EXTRA_SECRET_PATTERNS):
         text = pattern.sub("[redacted]", text)
     return _HIGH_ENTROPY_CANDIDATE.sub(_replace_high_entropy, text)
 
 
 def _contains_secret(text: str) -> bool:
-    if _BEARER_PATTERN.search(text):
-        return True
-    if _GENERIC_ASSIGNMENT_PATTERN.search(text):
-        return True
-    if any(pattern.search(text) for pattern in (*_SECRET_PATTERNS, *_EXTRA_SECRET_PATTERNS)):
-        return True
-    return any(
-        _looks_like_high_entropy_secret(match.group(0))
-        for match in _HIGH_ENTROPY_CANDIDATE.finditer(text)
-    )
+    return _redact_secrets(text) != text
+
+
+def _replace_encoded_token(match: re.Match[str]) -> str:
+    token = match.group(0)
+    decoded = token
+    for _ in range(2):
+        candidate = unquote(decoded)
+        if candidate == decoded:
+            break
+        decoded = candidate
+    if _contains_secret(decoded) or _contains_secret(token):
+        return "[redacted]"
+    return token
+
+
 _URL_IN_TEXT = re.compile(r"https?://[^\s'\"<>]+")
 _UNIX_LOCAL_PATH = re.compile(
     r"(?<![\w:/])/(?:Users|home|private|var|tmp|opt|mnt|Volumes)/[^\s'\"<>]+"
@@ -153,17 +210,23 @@ _SENSITIVE_KEYS = frozenset(
         "authorization",
         "bearer",
         "client_secret",
+        "clientsecret",
         "credential",
         "credentials",
         "id_token",
         "idtoken",
+        "private_key",
+        "privatekey",
         "password",
         "passwd",
-        "private_key",
         "refresh_token",
         "refreshtoken",
         "secret",
+        "secretkey",
+        "accesskey",
         "token",
+        "authtoken",
+        "bearertoken",
     }
 )
 _SENSITIVE_KEY_SUFFIXES = (
@@ -330,25 +393,43 @@ def _redact_paths_and_tokens(text: str) -> str:
     text = _UNIX_LOCAL_PATH.sub(lambda match: _basename_path(match.group(0)), text)
     text = _WINDOWS_LOCAL_PATH.sub(lambda match: _basename_path(match.group(0)), text)
     text = _PARENT_PATH.sub(lambda match: _basename_path(match.group(0)), text)
-    redacted = _redact_secrets(text)
-    if redacted != text:
-        return redacted
-    if "%" in text:
-        decoded = unquote(text)
-        if _contains_secret(decoded):
-            return _redact_secrets(decoded)
-    return text
+    text = _ENCODED_TOKEN.sub(_replace_encoded_token, text)
+    return _redact_secrets(text)
 
 
-def sanitize_text(value: str | None) -> str | None:
+def _sanitize_serialized_json(text: str, depth: int) -> str | None:
+    if depth >= 5:
+        return None
+    stripped = text.strip()
+    if not stripped or stripped[0] not in '{["':
+        return None
+    try:
+        parsed = json.loads(stripped)
+    except (json.JSONDecodeError, TypeError, ValueError):
+        return None
+    if not isinstance(parsed, (dict, list, str)):
+        return None
+    sanitized = sanitize_nested(parsed, _depth=depth + 1)
+    if sanitized == parsed:
+        return None
+    if isinstance(parsed, str):
+        return json.dumps(sanitized, ensure_ascii=False)
+    return json.dumps(sanitized, ensure_ascii=False, separators=(",", ":"))
+
+
+def sanitize_text(value: str | None, *, _depth: int = 0) -> str | None:
     """Redact secrets and machine-specific paths from free-form text.
 
     Public URLs without credentials or sensitive query parameters are preserved.
-    Normal prose is left unchanged.
+    Normal prose is left unchanged. Serialized JSON, including escaped and nested
+    JSON, is sanitized by key before falling back to text matching.
     """
 
     if not isinstance(value, str) or not value:
         return value
+    embedded = _sanitize_serialized_json(value, _depth)
+    if embedded is not None:
+        return embedded
     parts: list[str] = []
     last = 0
     for match in _URL_IN_TEXT.finditer(value):
@@ -359,7 +440,7 @@ def sanitize_text(value: str | None) -> str | None:
     return "".join(parts)
 
 
-def sanitize_nested(value, key: str | None = None):
+def sanitize_nested(value, key: str | None = None, *, _depth: int = 0):
     """Recursively sanitize dictionaries, lists, and strings.
 
     Sensitive keys are replaced entirely. Suite and URL keys receive structural
@@ -368,22 +449,33 @@ def sanitize_nested(value, key: str | None = None):
     """
 
     if isinstance(value, dict):
-        return {
-            str(item_key): sanitize_nested(item_value, key=str(item_key))
-            for item_key, item_value in value.items()
-        }
+        sanitized_dict: dict[str, object] = {}
+        for item_key, item_value in value.items():
+            original_key = str(item_key)
+            sanitized_key = sanitize_text(original_key, _depth=_depth) or original_key
+            candidate = sanitized_key
+            suffix = 2
+            while candidate in sanitized_dict:
+                candidate = f"{sanitized_key}#{suffix}"
+                suffix += 1
+            sanitized_dict[candidate] = sanitize_nested(
+                item_value, key=original_key, _depth=_depth
+            )
+        return sanitized_dict
     if isinstance(value, (list, tuple)):
-        return [sanitize_nested(item, key=key) for item in value]
+        return [sanitize_nested(item, key=key, _depth=_depth) for item in value]
     if isinstance(value, str):
         if key is not None:
             normalized = _normalize_key(key)
             if _is_sensitive_key(key):
+                if _is_placeholder_or_literal(value):
+                    return value
                 return "[redacted]"
             if normalized in _SUITE_KEYS:
                 return sanitize_suite_reference(value)
             if normalized in _URL_KEYS:
                 return sanitize_base_url(value)
-        return sanitize_text(value)
+        return sanitize_text(value, _depth=_depth)
     return value
 
 

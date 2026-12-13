@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hmac
 import json
 import platform
 import sys
@@ -25,7 +26,9 @@ from .assertions import (
 )
 from .fingerprint import (
     NON_EVALUATION_CONFIG_KEYS,
+    REPORT_HASH_FIELD,
     SCHEMA_VERSION,
+    compute_report_hash,
     compute_run_fingerprint,
 )
 from .runner import Trajectory
@@ -36,6 +39,11 @@ from .sanitize import (
 )
 
 JSONDict = dict[str, Any]
+
+
+class ReportIntegrityError(ValueError):
+    """A stored report's content no longer matches its recorded hash."""
+
 
 _PACKAGES = (
     "pydantic",
@@ -56,6 +64,7 @@ class RunReport(BaseModel):
     suite_hash: str = ""
     offline_plan_hash: str = ""
     run_fingerprint: str = ""
+    report_hash: str = ""
     suite_name: str = ""
     model: str
     base_url: str = ""
@@ -111,7 +120,9 @@ class RunReport(BaseModel):
         return sum(self.failures.values())
 
     def model_dump(self, *args: Any, **kwargs: Any) -> JSONDict:
-        return sanitize_nested(super().model_dump(*args, **kwargs))
+        payload = sanitize_nested(super().model_dump(*args, **kwargs))
+        payload[REPORT_HASH_FIELD] = compute_report_hash(payload)
+        return payload
 
     def model_dump_json(self, *, indent: int | None = None, **kwargs: Any) -> str:
         payload = self.model_dump(mode="json", **kwargs)
@@ -679,7 +690,7 @@ def inspect_trajectory(trajectory: Trajectory, *, max_result_chars: int = 600) -
 def save_report(report: RunReport, path: str | Path) -> Path:
     destination = Path(path)
     destination.parent.mkdir(parents=True, exist_ok=True)
-    payload = sanitize_nested(report.model_dump(mode="json"))
+    payload = report.model_dump(mode="json")
     destination.write_text(
         json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
         encoding="utf-8",
@@ -688,10 +699,25 @@ def save_report(report: RunReport, path: str | Path) -> Path:
 
 
 def load_report(path: str | Path) -> RunReport:
-    return RunReport.model_validate_json(Path(path).read_text(encoding="utf-8"))
+    text = Path(path).read_text(encoding="utf-8")
+    try:
+        payload = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"invalid report JSON in {path}: {exc}") from exc
+    if not isinstance(payload, dict):
+        raise ValueError(f"report must be a JSON object: {path}")
+    stored_hash = payload.get(REPORT_HASH_FIELD, "")
+    if stored_hash:
+        expected = compute_report_hash(payload)
+        if not hmac.compare_digest(str(stored_hash), expected):
+            raise ReportIntegrityError(
+                f"report hash mismatch in {path}: content changed after it was saved"
+            )
+    return RunReport.model_validate(payload)
 
 
 __all__ = [
+    "ReportIntegrityError",
     "RunReport",
     "compatibility_issues",
     "environment_snapshot",

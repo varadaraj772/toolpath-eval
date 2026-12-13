@@ -511,22 +511,39 @@ Each trajectory includes:
 - Pass/fail, failure mode, failure detail, and every assertion result.
 
 Run reports add schema version, suite content hash, offline plan hash, run fingerprint,
-pass rate, p50/p95/mean latency, tokens per task, failure counts, environment versions,
-suite metadata, and memory guard status (`aborted`, `abort_reason`, and guard stats).
+sanitized report hash, pass rate, p50/p95/mean latency, tokens per task, failure counts,
+environment versions, suite metadata, and memory guard status (`aborted`,
+`abort_reason`, and guard stats).
+
+Stored reports carry a `report_hash` computed after sanitization. `load_report` verifies
+it and raises `ReportIntegrityError` when the content changed after saving. The hash
+excludes the hash field itself, and reports without one are treated as legacy and loaded
+without verification. This detects accidental or unreviewed edits; it is not a signature
+or tamper-proof attestation.
 
 Persisted reports sanitize endpoint identifiers before writing. URL credentials, query
 strings, fragments, token-like path segments, absolute local paths, and nested secrets
 are removed. Scheme, host, port, path, suite id, safe suite basename, normal text, and
 public URLs are retained.
 
-Secret redaction follows the same two-stage approach used by mainstream scanners:
+Secret redaction uses a key-aware assignment rule for explicitly sensitive keys
+(`password`, `token`, `api_key`, `client_secret`, `authorization`, and similar), so short
+values such as `password=hunter2` and `token=abc123` are redacted. Quoted, escaped, and
+nested serialized JSON are sanitized by key rather than by entropy. Raw tool arguments,
+tool outputs, parse and schema errors, and sandbox diff keys and contents are sanitized
+at the model boundary.
 
-- Provider patterns for GitHub, AWS, Slack, Google, JWT, Stripe, and Bearer tokens.
-- A gitleaks-style generic keyword rule (`api_key`, `password`, `token`, and similar)
-  for `key = value` or `key: value` assignments.
+Additional layers:
+
+- Provider patterns for GitHub, AWS, Slack, Google, JWT, Stripe, OpenAI, Anthropic, and
+  Bearer/Basic authorization values.
+- Percent-encoded token detection, with the encoded token redacted as a whole.
 - Base64 entropy detection (`>= 4.5` bits per character) modeled on detect-secrets,
-  with allowlists for hex digests, UUIDs, semantic versions, and `${...}` or `{{...}}`
-  templates so normal configuration values are not redacted.
+  with allowlists for hex digests, UUIDs, semantic versions, placeholders, and literal
+  booleans so normal configuration values are not redacted.
+- A synthetic corpus in `tests/test_secret_corpus.py` measures false positives and
+  false negatives. This build measures 0/0 on 25 positive and 23 negative cases. That is
+  a regression baseline, not a claim of complete detection.
 
 Add organization-specific formats with `--redact-regex` or
 `set_extra_secret_patterns()`; both extend the defaults instead of replacing them.
@@ -548,8 +565,8 @@ Observed in this build:
 - `ruff check`: all checks passed.
 - `mypy`: no issues in 11 source files.
 - `pip check`: no broken requirements.
-- `pytest`: 94 passed in about 2.6 seconds on Python 3.12.13.
-- Coverage: 89.60% total, above the 85% gate.
+- `pytest`: 120 passed in about 3.8 seconds on Python 3.12.13.
+- Coverage: 90.10% total, above the 85% gate.
 - Offline benchmark: 30 trajectories in about 1.0 second.
 - Repeat benchmark: median pass rate and per-task consistency reported separately for
   baseline and fault-injected runs.
@@ -608,7 +625,9 @@ toolpath-eval/
     ├── test_memory_leaks.py
     ├── test_parallel_tools.py
     ├── test_repeat_eval.py
+    ├── test_report_integrity.py
     ├── test_sanitize.py
+    ├── test_secret_corpus.py
     └── test_sandbox.py
 ```
 
@@ -628,19 +647,28 @@ toolpath-eval/
   evaluation time. SQLite tool calls are intentionally restricted: read queries use
   read-only connections, and writes cannot use `ATTACH`, `DETACH`, mutating pragmas, or
   external file operations. Seed schemas through the scenario configuration instead.
-- Report sanitization uses sensitive keys, known token patterns, configurable custom
-  regexes, high-entropy token detection, local path prefixes, nested traversal, and
-  serialization boundaries. It cannot guarantee detection of every arbitrary secret
-  format embedded in prose without an organization-specific pattern.
+- Report sanitization uses key-aware assignments, known token patterns, configurable
+  custom regexes, serialized-JSON traversal, high-entropy token detection, local path
+  prefixes, nested traversal, and serialization boundaries. It cannot guarantee
+  detection of every arbitrary secret format embedded in prose without an
+  organization-specific pattern.
+- Stored report hashes detect accidental or unreviewed edits. They are not signatures,
+  tamper-proof attestations, or proof of origin. Legacy reports without a hash load
+  without verification.
 - Compatibility compares every evaluation config key by default. Only explicitly
   classified metadata is excluded. The benchmark-only compatibility renderer is private
   and is not reachable through ordinary CLI `diff`.
 - CI runs actionlint on the workflow, then Ruff, mypy, `pip check`, pytest with an 85%
   coverage gate, wheel and sdist builds, and an installed-wheel offline smoke test
   across Python 3.10 to 3.13.
-- Repeat-run statistics are available through `benchmarks/repeat_eval.py`. Extended
-  scenarios cover prompt injection, tool avoidance, ambiguity, user correction, and
-  idempotency; parallel tool-call execution is covered by a focused runner test.
+- `benchmarks/repeat_eval.py` repeats deterministic offline scripted executions through
+  the local mock server. Its statistics describe scripted replay stability, not
+  live-model reliability. It rejects repeats that used different suite content, offline
+  plans, or evaluation configuration. A task is consistent only when it appears exactly
+  once in every repeat and every observation has the same pass/fail outcome; missing or
+  duplicated tasks make the repeat inconsistent. Extended scenarios cover prompt
+  injection, tool avoidance, ambiguity, user correction, and idempotency; parallel
+  tool-call execution is covered by a focused runner test.
 - Offline token counts are estimates. Live counts prefer the endpoint's `usage` object.
 - `publish` is intentionally manual. Nothing in the framework uploads artifacts on its
   own.

@@ -7,6 +7,7 @@ from toolpath_eval.memory import BoundedTrajectoryStore, RunSummary
 from toolpath_eval.mockllm import ScriptedBackend
 from toolpath_eval.reporter import load_report, save_report, summarize
 from toolpath_eval.runner import ToolCallRecord, Trajectory, run_suite
+from toolpath_eval.sandbox import SandboxDiff
 from toolpath_eval.sanitize import (
     reset_extra_secret_patterns,
     sanitize_base_url,
@@ -131,6 +132,149 @@ def test_generic_assignment_secret_detection_and_allowlists():
         "token = {{ vault_token }}"
     )
     assert sanitize_text("token_version = v1.2.3") == "token_version = v1.2.3"
+
+
+def test_short_sensitive_assignments_are_redacted():
+    cases = {
+        "password=hunter2": "password=[redacted]",
+        "token=abc123": "token=[redacted]",
+        "api_key: short": "api_key: [redacted]",
+        "db_password = short": "db_password = [redacted]",
+        "x-api-key: short": "x-api-key: [redacted]",
+        "db.password = short": "db.password = [redacted]",
+        '{"apiKey": "short"}': '{"apiKey":"[redacted]"}',
+        "clientSecret=short": "clientSecret=[redacted]",
+        "accessToken: abc123": "accessToken: [redacted]",
+        'password="hunter2";': 'password="[redacted]";',
+        "password=hunter2,": "password=[redacted],",
+        "secret: 'abc'": "secret: '[redacted]'",
+        "Authorization: Basic dXNlcjpwYXNz": "Authorization: [redacted]",
+    }
+    for text, expected in cases.items():
+        assert sanitize_text(text) == expected
+
+
+def test_quoted_escaped_and_nested_json_are_redacted():
+    assert sanitize_text('{"password": "hunter2"}') == (
+        '{"password":"[redacted]"}'
+    )
+    assert sanitize_text('{\\"password\\":\\"hunter2\\"}') == (
+        '{\\"password\\":\\"[redacted]\\"}'
+    )
+    assert sanitize_text('{"payload":"{\\"token\\":\\"abc123\\"}"}') == (
+        '{"payload":"{\\"token\\":\\"[redacted]\\"}"}'
+    )
+    nested = sanitize_text(
+        '{"outer": {"client_secret": "s3cr3t", "ok": true}}'
+    )
+    assert "s3cr3t" not in nested
+    assert '"ok":true' in nested
+
+
+def test_encoded_and_punctuated_secrets_are_redacted():
+    assert sanitize_text("password=%68%75%6e%74%65%72%32") == (
+        "password=[redacted]"
+    )
+    assert sanitize_text("value=%73%6b-ABCDEFGH1234") == "value=[redacted]"
+    assert sanitize_text("https://example.com/v1?password=hunter2") == (
+        "https://example.com/v1"
+    )
+
+
+def test_placeholders_and_literals_are_preserved():
+    for text in (
+        "password = ${DB_PASSWORD}",
+        "password = {{ vault_password }}",
+        "token = null",
+        "token = false",
+        'password = ""',
+        '{"password": ""}',
+        '{"token": null}',
+    ):
+        assert sanitize_text(text) == text
+
+
+def test_trajectory_redacts_raw_arguments_outputs_errors_and_diff():
+    secret = "hunter2"
+    trajectory = Trajectory(
+        task_id="raw-and-diff",
+        run_id="raw-and-diff",
+        model="mock",
+        started_at=datetime.now(timezone.utc).isoformat(),
+        tool_calls=[
+            ToolCallRecord(
+                turn=0,
+                step=0,
+                name="write_file",
+                raw_arguments='{\\"password\\":\\"hunter2\\"}',
+                arguments={"password": secret},
+                result="token=abc123",
+                parse_error="password=hunter2",
+                schema_error="token=abc123",
+            )
+        ],
+        sandbox_diff=SandboxDiff(
+            files_added={
+                "/Users/alice/private/secret.txt": "password=hunter2",
+            },
+            files_changed={"relative.txt": "token=abc123"},
+            files_removed=["/Users/alice/private/old.txt"],
+            sqlite_changed=["/Users/alice/private/db.sqlite"],
+        ),
+    )
+    serialized = trajectory.model_dump_json()
+    assert secret not in serialized
+    assert "abc123" not in serialized
+    assert "/Users/alice" not in serialized
+    assert "relative.txt" in serialized
+
+
+def test_nested_dict_keys_are_sanitized():
+    sanitized = sanitize_nested(
+        {"/Users/alice/private/secret.txt": "plain content"}
+    )
+    assert "/Users/alice" not in repr(sanitized)
+    assert sanitized["[local-path]/secret.txt"] == "plain content"
+
+
+def test_nested_dict_key_collisions_do_not_drop_values():
+    sanitized = sanitize_nested(
+        {
+            "/Users/alice/a/file.txt": "first",
+            "/Users/bob/b/file.txt": "second",
+        }
+    )
+    assert "/Users/alice" not in repr(sanitized)
+    assert "/Users/bob" not in repr(sanitized)
+    assert len(sanitized) == 2
+    assert set(sanitized.values()) == {"first", "second"}
+
+
+def test_secret_negative_cases_are_not_redacted():
+    cases = (
+        "This is normal debugging text.",
+        "task id api-health-triage",
+        "commit 9f3a0e5b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f",
+        "uuid 123e4567-e89b-12d3-a456-426614174000",
+        "checksum sha256:9f3a0e5b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f",
+        "https://api.example.com/v1?foo=bar",
+        "max_tokens = 4096",
+        "token_version = v1.2.3",
+        "secretary = hello",
+        "password_hint = use a passphrase",
+        "debug_token_count = 5",
+        "secret_name = prod-db",
+        '{"path": "docs/x", "status": "ok"}',
+        '{"error": "file not found"}',
+        "tokenizer = bpe",
+        "passwordless = true",
+        "maxTokens = 4096",
+        "tokenCount = 5",
+        "apiVersion = 2",
+        "See https://example.com/docs?page=2 for details.",
+    )
+    for text in cases:
+        assert sanitize_text(text) == text
 
 
 def test_sanitize_nested_redacts_nested_config_and_sensitive_keys():
