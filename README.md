@@ -565,8 +565,8 @@ Observed in this build:
 - `ruff check`: all checks passed.
 - `mypy`: no issues in 11 source files.
 - `pip check`: no broken requirements.
-- `pytest`: 139 passed in about 3.9 seconds on Python 3.12.13.
-- Coverage: 90.10% total, above the 85% gate.
+- `pytest`: 169 passed in about 3.9 seconds on Python 3.12.13.
+- Coverage: 90.83% total, above the 85% gate.
 - Offline benchmark: 30 trajectories in about 1.0 second.
 - Repeat benchmark: median pass rate and per-task consistency reported separately for
   baseline and fault-injected runs.
@@ -575,6 +575,45 @@ Tests use a threaded local OpenAI-compatible HTTP server on an ephemeral port. T
 not require network access, a GPU, or an API key. Stop criteria are deterministic; the
 offline timeout fault uses a 0.6 second server delay against a 0.5 second request
 timeout.
+
+## Live repeat evaluation
+
+Offline repeats remain the default. Live repeats use the same
+`benchmarks/run_local_eval.py` live path and an OpenAI-compatible endpoint:
+
+```bash
+export OPENAI_API_KEY=...   # optional for local endpoints that ignore keys
+
+.venv/bin/python benchmarks/repeat_eval.py \
+  --live \
+  --base-url http://localhost:11434/v1 \
+  --model qwen3:8b \
+  --repeat 3 \
+  --request-timeout 30 \
+  --out benchmarks/repeat_live_results.json
+```
+
+`--api-key` is accepted as a convenience, but the value is forwarded to the child
+process through `OPENAI_API_KEY` and is never written to reports or printed. Prefer the
+environment variable.
+
+Each repeat is a complete live evaluation. Repeat identity requires a valid per-report
+`report_hash`, `suite_id`, `suite_hash`, `offline_plan_hash`, model, sanitized endpoint,
+and identical evaluation configuration, including retry, timeout, and memory-guard
+settings. Report hashes themselves are not compared across repeats because run timestamps
+and durations differ.
+
+The live output includes:
+
+- pass rate per repeat, with mean and median
+- per-task success frequency and outcome consistency
+- run p50/p95 latency, plus mean/median task, model, and harness latency
+- token usage and tokens per task, with `available: false` when usage is missing
+- retry counts, tool-call counts, and failure-mode distribution
+- task-set stability, including missing, duplicated, and changed tasks
+
+Live results are model measurements, not official benchmark scores. Offline repeat
+statistics remain deterministic scripted replay results.
 
 ## Project layout
 
@@ -662,18 +701,20 @@ toolpath-eval/
   coverage gate, wheel and sdist builds, and an installed-wheel offline smoke test
   across Python 3.10 to 3.13.
 - `benchmarks/repeat_eval.py` repeats deterministic offline scripted executions through
-  the local mock server. Its statistics describe scripted replay stability, not
-  live-model reliability. It verifies each report's sanitized report hash and suite
-  identity, then rejects repeats that used different suite content, offline plans, or
-  evaluation configuration. Both `baseline` and `degraded` reports must carry
+  the local mock server by default. With `--live`, it repeats live-model evaluations
+  through an OpenAI-compatible endpoint and aggregates model variance. Both modes verify
+  each report's sanitized report hash and suite identity, then reject repeats that used
+  different suite content, plans, models, endpoints, or evaluation configuration.
+  Offline `baseline`/`degraded` reports and live reports must carry
   `report_hash`, `suite_id`, `suite_hash`, and `offline_plan_hash`; repeat-result files
   from older builds that lack these fields are rejected and must be regenerated.
   Report files loaded directly by `load_report()` remain legacy-compatible when they
   omit `report_hash`. A task is consistent only when it appears exactly once in every
   repeat and every observation has the same pass/fail outcome; missing or duplicated
-  tasks make the repeat inconsistent. Extended scenarios cover prompt injection, tool
-  avoidance, ambiguity, user correction, and idempotency; parallel tool-call execution
-  is covered by a focused runner test.
+  tasks make the repeat inconsistent. Live statistics are model measurements, not
+  official benchmark scores. Extended scenarios cover prompt injection, tool avoidance,
+  ambiguity, user correction, and idempotency; parallel tool-call execution is covered
+  by a focused runner test.
 - Offline token counts are estimates. Live counts prefer the endpoint's `usage` object.
 - `publish` is intentionally manual. Nothing in the framework uploads artifacts on its
   own.

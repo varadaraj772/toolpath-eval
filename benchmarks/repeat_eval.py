@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
-"""Repeat the offline scripted benchmark and report stability statistics.
+"""Repeat offline scripted or live-model evaluations and report stability statistics.
 
-Every repeat runs ``benchmarks/run_local_eval.py --offline``. These are scripted
-offline executions through the local mock OpenAI-compatible server. They are not
-live-model reliability measurements, and the output must not be described as
-such. The script also verifies that every repeat used the same suite content,
-offline plan, and configuration.
+Offline mode (the default) runs ``benchmarks/run_local_eval.py --offline`` and reports
+deterministic scripted replay statistics. Live mode runs the same benchmark without
+``--offline`` against a configured OpenAI-compatible endpoint and reports live-model
+measurements. Live results are model evaluations, not official benchmark scores.
+
+Every repeat is checked for suite content, plan, configuration, model, endpoint, and
+per-report integrity before statistics are aggregated.
 """
 
 from __future__ import annotations
@@ -13,6 +15,7 @@ from __future__ import annotations
 import argparse
 import hmac
 import json
+import os
 import statistics
 import subprocess
 import sys
@@ -29,14 +32,25 @@ from toolpath_eval.fingerprint import (  # noqa: E402
     compute_report_hash,
     evaluation_config,
 )
+from toolpath_eval.memory import (  # noqa: E402
+    DEFAULT_MAX_SWAP_GROWTH_MB,
+    DEFAULT_MAX_SWAP_PERCENT,
+    DEFAULT_MIN_FREE_RAM_MB,
+)
 
 DEFAULT_OUT = ROOT / "benchmarks" / "repeat_results.json"
+DEFAULT_LIVE_OUT = ROOT / "benchmarks" / "repeat_live_results.json"
 BENCHMARK = ROOT / "benchmarks" / "run_local_eval.py"
 OFFLINE_MODE = "offline-scripted"
+LIVE_MODE = "live"
 OFFLINE_NOTES = (
     "Repeated offline scripted executions through the local mock "
     "OpenAI-compatible server. These statistics describe deterministic scripted "
     "replays, not live-model reliability."
+)
+LIVE_NOTES = (
+    "Repeated live-model evaluations through an OpenAI-compatible endpoint. "
+    "These are model measurements, not official benchmark scores."
 )
 
 
@@ -61,7 +75,14 @@ def iqr(values: list[float]) -> list[float]:
     ]
 
 
-def _identity(result: dict[str, Any], run_index: int = 1) -> dict[str, Any]:
+def _identity(
+    result: dict[str, Any],
+    run_index: int = 1,
+    *,
+    modes: tuple[str, ...] = ("baseline", "degraded"),
+    require_model: bool = False,
+    require_base_url: bool = False,
+) -> dict[str, Any]:
     if not isinstance(result, dict):
         raise ValueError(
             f"repeat run {run_index}: result must be a JSON object"
@@ -87,10 +108,18 @@ def _identity(result: dict[str, Any], run_index: int = 1) -> dict[str, Any]:
 
     configs: dict[str, Any] = {}
     report_hashes: dict[str, list[Any]] = {}
-    for name in ("baseline", "degraded"):
+    models: dict[str, str] = {}
+    base_urls: dict[str, str] = {}
+    for name in modes:
         report = runs.get(name)
         if not isinstance(report, dict):
             raise ValueError(f"repeat run {run_index}: missing {name} report")
+
+        report_trajectories = report.get("trajectories")
+        if not isinstance(report_trajectories, list):
+            raise ValueError(
+                f"repeat run {run_index}: {name} report is missing trajectories"
+            )
 
         stored_hash = report.get(REPORT_HASH_FIELD)
         if not isinstance(stored_hash, str) or not stored_hash:
@@ -153,9 +182,38 @@ def _identity(result: dict[str, Any], run_index: int = 1) -> dict[str, Any]:
                 f"repeat run {run_index}: {name} report config is not an object"
             )
         configs[name] = evaluation_config(report_config)
+
+        if require_model:
+            model = report.get("model")
+            if not isinstance(model, str) or not model:
+                raise ValueError(
+                    f"repeat run {run_index}: {name} report is missing model"
+                )
+            config_model = report_config.get("model")
+            if config_model is not None and config_model != model:
+                raise ValueError(
+                    f"repeat run {run_index}: {name} report model does not "
+                    "match its configuration"
+                )
+            models[name] = model
+
+        if require_base_url:
+            base_url = report.get("base_url")
+            if not isinstance(base_url, str) or not base_url:
+                raise ValueError(
+                    f"repeat run {run_index}: {name} report is missing base_url"
+                )
+            config_base_url = report_config.get("base_url")
+            if config_base_url is not None and config_base_url != base_url:
+                raise ValueError(
+                    f"repeat run {run_index}: {name} report base_url does not "
+                    "match its configuration"
+                )
+            base_urls[name] = base_url
+
         report_hashes[name] = [report_suite_hash, report_plan_hash]
 
-    return {
+    identity = {
         "suite_id": suite_id,
         "suite_hash": suite_hash,
         "offline_plan_hash": offline_plan_hash,
@@ -163,6 +221,11 @@ def _identity(result: dict[str, Any], run_index: int = 1) -> dict[str, Any]:
         "configs": configs,
         "report_hashes": report_hashes,
     }
+    if models:
+        identity["models"] = models
+    if base_urls:
+        identity["base_urls"] = base_urls
+    return identity
 
 
 def _identity_key(identity: dict[str, Any]) -> str:
@@ -354,44 +417,268 @@ def aggregate_runs(results: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+def _numeric_summary(values: list[float]) -> dict[str, Any]:
+    return {
+        "values": values,
+        "mean": round(statistics.mean(values), 2) if values else 0.0,
+        "median": round(statistics.median(values), 2) if values else 0.0,
+        "min": min(values) if values else 0.0,
+        "max": max(values) if values else 0.0,
+        "p50": round(percentile(values, 50), 2),
+        "p95": round(percentile(values, 95), 2),
+    }
+
+
+def _live_usage_statistics(results: list[dict[str, Any]]) -> dict[str, Any]:
+    reports = [result["runs"]["live"] for result in results]
+    available = all(
+        isinstance(report.get("total_tokens"), (int, float))
+        for report in reports
+    )
+    keys = ("total_tokens", "prompt_tokens", "completion_tokens", "tokens_per_task")
+    statistics_by_key = {
+        key: _numeric_summary(
+            [float(report.get(key, 0) or 0) for report in reports]
+        )
+        for key in keys
+    }
+    return {
+        "available": available,
+        "usage_estimated": any(bool(report.get("usage_estimated")) for report in reports),
+        **statistics_by_key,
+    }
+
+
+def _live_latency_statistics(
+    results: list[dict[str, Any]],
+    mode_statistics: dict[str, Any],
+) -> dict[str, Any]:
+    durations: list[float] = []
+    llm_latency: list[float] = []
+    agent_latency: list[float] = []
+    harness_latency: list[float] = []
+    for result in results:
+        for trajectory in result["runs"]["live"]["trajectories"]:
+            duration = float(trajectory.get("duration_ms", 0.0))
+            durations.append(duration)
+            agent = float(trajectory.get("llm_latency_ms", 0.0))
+            tools = sum(
+                float(call.get("latency_ms", 0.0))
+                for call in trajectory.get("tool_calls", [])
+            )
+            if trajectory.get("timed_out"):
+                continue
+            llm_latency.append(agent)
+            agent_latency.append(agent)
+            harness_latency.append(max(0.0, duration - agent - tools))
+
+    run_p50 = dict(mode_statistics["run_p50_ms"])
+    run_p50["mean"] = round(
+        statistics.mean(run_p50["values"]), 2
+    ) if run_p50["values"] else 0.0
+    run_p95 = dict(mode_statistics["run_p95_ms"])
+    run_p95["mean"] = round(
+        statistics.mean(run_p95["values"]), 2
+    ) if run_p95["values"] else 0.0
+
+    return {
+        "run_p50_ms": run_p50,
+        "run_p95_ms": run_p95,
+        "duration_ms": _numeric_summary(durations),
+        "llm_latency_ms": _numeric_summary(llm_latency),
+        "agent_latency_ms": _numeric_summary(agent_latency),
+        "harness_latency_ms": _numeric_summary(harness_latency),
+        "timeout_ms": mode_statistics["fault_timeout_ms"],
+    }
+
+
+def aggregate_live_runs(results: list[dict[str, Any]]) -> dict[str, Any]:
+    if not results:
+        raise ValueError("at least one live benchmark result is required")
+
+    identities = [
+        _identity(
+            result,
+            run_index,
+            modes=("live",),
+            require_model=True,
+            require_base_url=True,
+        )
+        for run_index, result in enumerate(results, start=1)
+    ]
+    first = identities[0]
+    first_key = _identity_key(first)
+    for index, identity in enumerate(identities[1:], start=2):
+        if _identity_key(identity) != first_key:
+            raise ValueError(
+                f"repeat run {index} used different suite content, model, "
+                "endpoint, or evaluation configuration"
+            )
+
+    for index, result in enumerate(results, start=1):
+        report = result["runs"]["live"]
+        for field in ("pass_rate", "p50_latency_ms", "p95_latency_ms"):
+            if not isinstance(report.get(field), (int, float)):
+                raise ValueError(
+                    f"repeat run {index}: live report is missing {field}"
+                )
+
+    statistics_by_mode = _mode_statistics(results, "live")
+    pass_rate = dict(statistics_by_mode["pass_rate"])
+    pass_rate["mean"] = (
+        round(statistics.mean(pass_rate["values"]), 2)
+        if pass_rate["values"]
+        else 0.0
+    )
+
+    per_task: dict[str, dict[str, Any]] = {}
+    for task, item in statistics_by_mode["per_task"].items():
+        success_rate = (
+            round(100.0 * item["passes"] / item["runs_present"], 2)
+            if item["runs_present"]
+            else 0.0
+        )
+        per_task[task] = {**item, "success_rate": success_rate}
+
+    failures: dict[str, int] = {}
+    for result in results:
+        for mode, count in (result["runs"]["live"].get("failures") or {}).items():
+            failures[mode] = failures.get(mode, 0) + int(count)
+
+    retries = dict(statistics_by_mode["retries"])
+    retries["mean"] = (
+        round(statistics.mean(retries["values"]), 2)
+        if retries["values"]
+        else 0.0
+    )
+
+    return {
+        "mode": LIVE_MODE,
+        "notes": LIVE_NOTES,
+        "repeat_count": len(results),
+        "identity": first,
+        "identity_verified": True,
+        "model": first.get("models", {}).get("live"),
+        "base_url": first.get("base_urls", {}).get("live"),
+        "pass_rate": pass_rate,
+        "per_task": per_task,
+        "latency": _live_latency_statistics(results, statistics_by_mode),
+        "tokens": _live_usage_statistics(results),
+        "retries": retries,
+        "tool_calls": statistics_by_mode["tool_calls"],
+        "failures": dict(sorted(failures.items())),
+        "task_set_stable": statistics_by_mode["task_set_stable"],
+        "all_tasks_consistent": statistics_by_mode["all_tasks_consistent"],
+        "memory_rss_growth_mb": [
+            float(result.get("memory", {}).get("rss_growth_mb", 0.0))
+            for result in results
+        ],
+        "runtime_s": [float(result.get("runtime_s", 0.0)) for result in results],
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repeat", type=int, default=5)
     parser.add_argument("--suite", type=Path, default=ROOT / "scenarios" / "core_ops.yaml")
     parser.add_argument("--limit", type=int, default=None)
-    parser.add_argument("--out", type=Path, default=DEFAULT_OUT)
+    parser.add_argument("--live", action="store_true", help="Run live-model repeats.")
+    parser.add_argument("--base-url", default=None, help="OpenAI-compatible base URL.")
+    parser.add_argument("--model", default=None, help="Model name served by the endpoint.")
+    parser.add_argument(
+        "--api-key",
+        default=None,
+        help=(
+            "API key for the live endpoint. Prefer OPENAI_API_KEY; the value is "
+            "passed through the environment and never written to reports."
+        ),
+    )
+    parser.add_argument("--max-retries", type=int, default=2)
+    parser.add_argument("--request-timeout", type=float, default=None)
+    parser.add_argument(
+        "--min-free-ram-mb", type=int, default=DEFAULT_MIN_FREE_RAM_MB
+    )
+    parser.add_argument(
+        "--max-swap-percent", type=float, default=DEFAULT_MAX_SWAP_PERCENT
+    )
+    parser.add_argument(
+        "--max-swap-growth-mb", type=float, default=DEFAULT_MAX_SWAP_GROWTH_MB
+    )
+    parser.add_argument("--out", type=Path, default=None)
     args = parser.parse_args(argv)
     if args.repeat < 1:
         raise SystemExit("--repeat must be at least 1")
+    if args.live:
+        if not args.base_url:
+            raise SystemExit("--base-url is required with --live")
+        if not args.model:
+            raise SystemExit("--model is required with --live")
+        if args.max_retries < 0:
+            raise SystemExit("--max-retries must be non-negative")
+        if args.request_timeout is not None and args.request_timeout <= 0:
+            raise SystemExit("--request-timeout must be positive")
+
+    env = os.environ.copy()
+    if args.live and args.api_key:
+        env["OPENAI_API_KEY"] = args.api_key
 
     results = []
     with tempfile.TemporaryDirectory(prefix="toolpath-repeat-") as directory:
         for index in range(1, args.repeat + 1):
             run_path = Path(directory) / f"run-{index}.json"
-            command = [
-                sys.executable,
-                str(BENCHMARK),
-                "--offline",
-                "--suite",
-                str(args.suite),
-                "--out",
-                str(run_path),
-            ]
+            command = [sys.executable, str(BENCHMARK)]
+            if args.live:
+                command.extend(
+                    [
+                        "--base-url",
+                        str(args.base_url),
+                        "--model",
+                        str(args.model),
+                        "--max-retries",
+                        str(args.max_retries),
+                        "--min-free-ram-mb",
+                        str(args.min_free_ram_mb),
+                        "--max-swap-percent",
+                        str(args.max_swap_percent),
+                        "--max-swap-growth-mb",
+                        str(args.max_swap_growth_mb),
+                    ]
+                )
+                if args.request_timeout is not None:
+                    command.extend(
+                        ["--request-timeout", str(args.request_timeout)]
+                    )
+            else:
+                command.append("--offline")
+            command.extend(
+                ["--suite", str(args.suite), "--out", str(run_path)]
+            )
             if args.limit is not None:
                 command.extend(["--limit", str(args.limit)])
-            subprocess.run(command, check=True, cwd=ROOT)
+            subprocess.run(command, check=True, cwd=ROOT, env=env)
             results.append(json.loads(run_path.read_text(encoding="utf-8")))
 
-    summary = aggregate_runs(results)
-    args.out.parent.mkdir(parents=True, exist_ok=True)
-    args.out.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
-    print(
-        f"mode={summary['mode']} repeat={summary['repeat_count']} "
-        f"baseline={summary['baseline']['pass_rate']['median']}% "
-        f"degraded={summary['degraded']['pass_rate']['median']}% "
-        f"consistent={summary['all_tasks_consistent']}"
+    summary = aggregate_live_runs(results) if args.live else aggregate_runs(results)
+    destination = args.out or (DEFAULT_LIVE_OUT if args.live else DEFAULT_OUT)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    destination.write_text(
+        json.dumps(summary, indent=2) + "\n", encoding="utf-8"
     )
-    print(f"wrote {args.out}")
+    if args.live:
+        print(
+            f"mode={summary['mode']} repeat={summary['repeat_count']} "
+            f"pass_rate median={summary['pass_rate']['median']}% "
+            f"mean={summary['pass_rate']['mean']}% "
+            f"consistent={summary['all_tasks_consistent']}"
+        )
+    else:
+        print(
+            f"mode={summary['mode']} repeat={summary['repeat_count']} "
+            f"baseline={summary['baseline']['pass_rate']['median']}% "
+            f"degraded={summary['degraded']['pass_rate']['median']}% "
+            f"consistent={summary['all_tasks_consistent']}"
+        )
+    print(f"wrote {destination}")
     return 0
 
 

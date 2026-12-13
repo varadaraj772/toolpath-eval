@@ -59,6 +59,7 @@ from toolpath_eval.runner import (  # noqa: E402
     run_suite_with_status,
 )
 from toolpath_eval.sanitize import (  # noqa: E402
+    sanitize_base_url,
     sanitize_nested,
     sanitize_suite_reference,
     set_extra_secret_patterns,
@@ -245,10 +246,33 @@ def run_live(args: argparse.Namespace) -> dict:
             max_swap_growth_mb=args.max_swap_growth_mb,
         )
     )
+    evaluation_config = {
+        "mode": "live",
+        "model": args.model,
+        "base_url": sanitize_base_url(args.base_url),
+        "temperature": 0.0,
+        "max_retries": args.max_retries,
+        "request_timeout_s": args.request_timeout,
+        "scenario_timeout_s": sorted(
+            {scenario.timeout_s for scenario in scenarios}
+        ),
+        "min_free_ram_mb": args.min_free_ram_mb,
+        "max_swap_percent": args.max_swap_percent,
+        "max_swap_growth_mb": args.max_swap_growth_mb,
+        "limit": args.limit,
+    }
     outcome = None
     with tempfile.TemporaryDirectory(prefix="toolpath-live-") as directory:
         store_path = Path(directory) / "trajectories.sqlite3"
         with BoundedTrajectoryStore(store_path, batch_size=8) as store:
+            store.start_run(
+                RunSummary(
+                    run_id="live-benchmark",
+                    model=args.model,
+                    suite_id=suite.suite_id,
+                    config=evaluation_config,
+                )
+            )
             with MemoryMonitor() as monitor:
                 try:
                     outcome = run_suite_with_status(
@@ -276,7 +300,7 @@ def run_live(args: argparse.Namespace) -> dict:
         model=args.model,
         base_url=args.base_url,
         profile="live",
-        config={"mode": "live", "limit": args.limit},
+        config=evaluation_config,
         aborted=outcome.aborted,
         abort_reason=outcome.abort_reason,
         internal_error=outcome.internal_error,

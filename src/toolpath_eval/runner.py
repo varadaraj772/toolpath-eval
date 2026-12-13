@@ -48,7 +48,11 @@ class RunnerError(RuntimeError):
 
 
 class LLMTimeoutError(RunnerError):
-    """Raised when the model call exceeds the scenario deadline."""
+    """Raised when an individual model request times out."""
+
+
+class ScenarioTimeoutError(RunnerError):
+    """Raised when the scenario's wall-clock deadline is exhausted."""
 
 
 class RunAbortedWarning(RuntimeWarning):
@@ -99,7 +103,7 @@ class ChatBackend(Protocol):
         tools: list[ToolSpec],
         *,
         model: str,
-        timeout: float,
+        timeout: float | None,
     ) -> LLMResponse: ...
 
 
@@ -153,14 +157,15 @@ class OpenAIBackend:
         tools: list[ToolSpec],
         *,
         model: str,
-        timeout: float,
+        timeout: float | None,
     ) -> LLMResponse:
         kwargs: JSONDict = {
             "model": model,
             "messages": messages,
             "temperature": 0.0,
-            "timeout": timeout,
         }
+        if timeout is not None:
+            kwargs["timeout"] = timeout
         if tools:
             kwargs["tools"] = [tool.as_openai_tool() for tool in tools]
             kwargs["tool_choice"] = "auto"
@@ -300,6 +305,7 @@ class Trajectory(BaseModel):
     usage: Usage = Field(default_factory=Usage)
     usage_estimated: bool = False
     retry_count: int = 0
+    retry_details: list[str] = Field(default_factory=list)
     llm_latency_ms: float = 0.0
     tokens_per_sec: float = 0.0
     final_content: str | None = None
@@ -336,6 +342,7 @@ class Trajectory(BaseModel):
         self.final_content = sanitize_text(self.final_content)
         self.failure_detail = sanitize_text(self.failure_detail)
         self.error = sanitize_text(self.error)
+        self.retry_details = sanitize_nested(self.retry_details)
         self.assertions = sanitize_nested(self.assertions)
         self.sandbox_diff.files_added = sanitize_nested(
             self.sandbox_diff.files_added
@@ -400,6 +407,8 @@ class TrajectoryRunner:
         retry_backoff_s: float = 0.2,
         max_request_timeout_s: float | None = None,
         memory_guard: MemoryGuard | None = None,
+        clock: Callable[[], float] = time.perf_counter,
+        sleep: Callable[[float], None] = time.sleep,
     ) -> None:
         self.backend = backend
         self.model = model
@@ -407,6 +416,10 @@ class TrajectoryRunner:
         self.retry_backoff_s = retry_backoff_s
         self.max_request_timeout_s = max_request_timeout_s
         self.memory_guard = memory_guard
+        self._clock = clock
+        self._sleep = sleep
+        self._last_retry_count = 0
+        self._last_retry_details: list[str] = []
 
     def _guard(self) -> None:
         if self.memory_guard is not None:
@@ -416,12 +429,19 @@ class TrajectoryRunner:
 
     def run(self, scenario: Scenario, sandbox: Sandbox, run_id: str) -> Trajectory:
         started_wall = datetime.now(timezone.utc)
-        started = time.perf_counter()
+        started = self._clock()
+        scenario_timeout = scenario.timeout_s
+        deadline = (
+            None
+            if scenario_timeout is None
+            else started + scenario_timeout
+        )
         messages: list[JSONDict] = [{"role": "system", "content": scenario.system}]
         tool_records: list[ToolCallRecord] = []
         turn_records: list[TurnRecord] = []
         usage = Usage()
         retry_count = 0
+        retry_details: list[str] = []
         llm_latency_ms = 0.0
         usage_estimated = False
         final_content: str | None = None
@@ -431,40 +451,57 @@ class TrajectoryRunner:
 
         for turn_index, user_message in enumerate(scenario.user_turns):
             messages.append({"role": "user", "content": user_message})
-            turn_started = time.perf_counter()
+            turn_started = self._clock()
             turn_usage = Usage()
             turn_call_count = 0
             assistant_content: str | None = None
 
             for step in range(scenario.max_steps):
-                remaining = scenario.timeout_s - (time.perf_counter() - started)
-                if remaining <= 0:
+                remaining = self._remaining(deadline)
+                if remaining is not None and remaining <= 0:
                     timed_out = True
                     stop_reason = "timeout"
-                    error = f"scenario exceeded {scenario.timeout_s:.1f}s deadline"
+                    error = self._deadline_message(scenario_timeout)
                     break
                 request_timeout = remaining
-                if self.max_request_timeout_s is not None:
-                    request_timeout = min(request_timeout, self.max_request_timeout_s)
+                if self.max_request_timeout_s is not None and (
+                    request_timeout is None
+                    or self.max_request_timeout_s < request_timeout
+                ):
+                    request_timeout = self.max_request_timeout_s
                 try:
                     response, attempts = self._complete(
-                        messages, scenario.tools, request_timeout
+                        messages,
+                        scenario.tools,
+                        request_timeout,
+                        deadline=deadline,
+                        scenario_timeout_s=scenario_timeout,
                     )
                 except MemoryGuardError:
                     raise
+                except ScenarioTimeoutError as exc:
+                    retry_count += self._last_retry_count
+                    retry_details.extend(self._last_retry_details)
+                    timed_out = True
+                    stop_reason = "timeout"
+                    error = str(exc)
+                    break
                 except LLMTimeoutError as exc:
                     retry_count += self._last_retry_count
+                    retry_details.extend(self._last_retry_details)
                     timed_out = True
                     stop_reason = "timeout"
                     error = str(exc)
                     break
                 except Exception as exc:
                     retry_count += self._last_retry_count
+                    retry_details.extend(self._last_retry_details)
                     stop_reason = "error"
                     error = f"{type(exc).__name__}: {exc}"
                     break
 
                 retry_count += attempts
+                retry_details.extend(self._last_retry_details)
                 usage = usage.merged(response.usage)
                 turn_usage = turn_usage.merged(response.usage)
                 usage_estimated = usage_estimated or response.usage_estimated
@@ -530,14 +567,14 @@ class TrajectoryRunner:
                     assistant_content=assistant_content,
                     tool_calls=turn_call_count,
                     usage=turn_usage,
-                    latency_ms=(time.perf_counter() - turn_started) * 1000.0,
+                    latency_ms=(self._clock() - turn_started) * 1000.0,
                 )
             )
             if timed_out or stop_reason in {"error", "timeout", "step_limit"}:
                 break
 
         final_state = sandbox.snapshot()
-        duration_ms = (time.perf_counter() - started) * 1000.0
+        duration_ms = (self._clock() - started) * 1000.0
         tokens_per_sec = (
             usage.completion_tokens / (llm_latency_ms / 1000.0) if llm_latency_ms > 0 else 0.0
         )
@@ -556,6 +593,7 @@ class TrajectoryRunner:
             usage=usage,
             usage_estimated=usage_estimated,
             retry_count=retry_count,
+            retry_details=retry_details,
             llm_latency_ms=llm_latency_ms,
             tokens_per_sec=tokens_per_sec,
             final_content=final_content,
@@ -569,38 +607,92 @@ class TrajectoryRunner:
 
     # -- internals ---------------------------------------------------------
 
-    _last_retry_count = 0
+    def _remaining(self, deadline: float | None) -> float | None:
+        if deadline is None:
+            return None
+        return deadline - self._clock()
+
+    @staticmethod
+    def _deadline_message(scenario_timeout_s: float | None) -> str:
+        if scenario_timeout_s is None:
+            return "scenario deadline exhausted"
+        return f"scenario exceeded {scenario_timeout_s:.1f}s deadline"
+
+    @staticmethod
+    def _timeout_suffix(timeout: float | None) -> str:
+        return f" after {timeout:.2f}s" if timeout is not None else ""
 
     def _complete(
         self,
         messages: list[JSONDict],
         tools: list[ToolSpec],
-        request_timeout: float,
+        request_timeout: float | None,
+        *,
+        deadline: float | None,
+        scenario_timeout_s: float | None,
     ) -> tuple[LLMResponse, int]:
         attempt = 0
         self._last_retry_count = 0
+        self._last_retry_details = []
         while True:
             self._guard()
+            remaining = self._remaining(deadline)
+            if remaining is not None and remaining <= 0:
+                raise ScenarioTimeoutError(
+                    self._deadline_message(scenario_timeout_s)
+                )
+            effective_timeout = request_timeout
+            if remaining is not None and (
+                effective_timeout is None or remaining < effective_timeout
+            ):
+                effective_timeout = remaining
             try:
                 response = self.backend.complete(
-                    messages, tools, model=self.model, timeout=request_timeout
+                    messages, tools, model=self.model, timeout=effective_timeout
                 )
             except MemoryGuardError:
                 raise
             except Exception as exc:
-                self._last_retry_count = attempt
+                self._last_retry_details.append(
+                    f"attempt {attempt + 1}: {type(exc).__name__}: {exc}"
+                )
                 if attempt >= self.max_retries or not _is_retryable(exc):
+                    self._last_retry_count = attempt
                     if isinstance(exc, (APITimeoutError, TimeoutError)):
+                        remaining_after = self._remaining(deadline)
+                        if remaining_after is not None and remaining_after <= 0:
+                            raise ScenarioTimeoutError(
+                                f"{self._deadline_message(scenario_timeout_s)}; "
+                                f"last model call timed out"
+                                f"{self._timeout_suffix(effective_timeout)}"
+                            ) from exc
                         raise LLMTimeoutError(
-                            f"model call timed out after {request_timeout:.2f}s"
+                            f"model call timed out"
+                            f"{self._timeout_suffix(effective_timeout)}"
                         ) from exc
                     raise
-                attempt += 1
-                delay = self.retry_backoff_s * (2 ** (attempt - 1))
-                time.sleep(delay)
+
+                next_attempt = attempt + 1
+                delay = self.retry_backoff_s * (2 ** attempt)
+                remaining = self._remaining(deadline)
+                if remaining is not None and remaining <= delay:
+                    self._last_retry_count = attempt
+                    raise ScenarioTimeoutError(
+                        f"{self._deadline_message(scenario_timeout_s)} before "
+                        f"retry {next_attempt}; {max(remaining, 0.0):.2f}s "
+                        f"remaining, {delay:.2f}s backoff required"
+                    ) from exc
+                attempt = next_attempt
+                self._sleep(delay)
                 continue
             self._guard()
             self._last_retry_count = attempt
+            remaining_after = self._remaining(deadline)
+            if remaining_after is not None and remaining_after <= 0:
+                raise ScenarioTimeoutError(
+                    f"{self._deadline_message(scenario_timeout_s)}; model call "
+                    "completed after the deadline"
+                )
             return response, attempt
 
 
@@ -814,6 +906,7 @@ __all__ = [
     "RunnerError",
     "RunAbortedWarning",
     "RunInternalErrorWarning",
+    "ScenarioTimeoutError",
     "SuiteRunStatus",
     "ToolCallRecord",
     "Trajectory",
