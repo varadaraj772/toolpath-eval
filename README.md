@@ -408,7 +408,7 @@ from toolpath_eval.assertions import (
 | `assert_max_tool_calls(trajectory, maximum)` | Caps the total number of tool calls. BFCL irrelevance splits use a cap of zero. |
 | `assert_no_loop(trajectory, max_repeats=3)` | Fails on three consecutive identical calls, or on repeated 2-3 call cycles with at least three calls. |
 | `assert_pydantic_output(trajectory, schema)` | Parses the final assistant message, optionally strips a Markdown code fence, and validates it against a Pydantic model or a practical JSON Schema subset. |
-| `assert_state_matches(sandbox, expected)` | Compares exact file content, substring content, absent files, SQLite query rows, and HTTP call counts and paths. |
+| `assert_state_matches(sandbox, expected)` | Compares exact file content, substring content, required-fragment sets, line limits, absent files, SQLite query rows, and HTTP call counts and paths. |
 | `assert_tool_arguments(trajectory, expected_calls)` | Matches dataset ground truth in order, including accepted-value alternatives and optional arguments. |
 | `evaluate(scenario, trajectory, sandbox)` | Runs the scenario's expected checks and returns an `EvaluationResult`. |
 
@@ -565,8 +565,8 @@ Observed in this build:
 - `ruff check`: all checks passed.
 - `mypy`: no issues in 11 source files.
 - `pip check`: no broken requirements.
-- `pytest`: 169 passed in about 3.9 seconds on Python 3.12.13.
-- Coverage: 90.83% total, above the 85% gate.
+- `pytest`: 174 passed in about 3.9 seconds on Python 3.12.13.
+- Coverage: 90.86% total, above the 85% gate.
 - Offline benchmark: 30 trajectories in about 1.0 second.
 - Repeat benchmark: median pass rate and per-task consistency reported separately for
   baseline and fault-injected runs.
@@ -590,12 +590,19 @@ export OPENAI_API_KEY=...   # optional for local endpoints that ignore keys
   --model qwen3:8b \
   --repeat 3 \
   --request-timeout 30 \
+  --keep-runs \
   --out benchmarks/repeat_live_results.json
 ```
 
 `--api-key` is accepted as a convenience, but the value is forwarded to the child
 process through `OPENAI_API_KEY` and is never written to reports or printed. Prefer the
 environment variable.
+
+`--keep-runs` retains every completed individual report in
+`<out-stem>_runs/` and records that directory and its files under
+`retained_reports` in the aggregate. Existing retention directories are refused rather
+than overwritten. Without `--keep-runs`, temporary per-run files are removed as before.
+Completed reports from earlier repeats remain on disk if a later repeat fails.
 
 Each repeat is a complete live evaluation. Repeat identity requires a valid per-report
 `report_hash`, `suite_id`, `suite_hash`, `offline_plan_hash`, model, sanitized endpoint,

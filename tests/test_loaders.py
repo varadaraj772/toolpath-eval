@@ -27,6 +27,25 @@ def test_core_suite_loads_fifteen_scenarios(suite):
     assert len({scenario.id for scenario in suite.scenarios}) == 15
     by_id = {scenario.id: scenario for scenario in suite.scenarios}
     assert by_id["sqlite-add-column"].tool_names == ["sqlite_query", "sqlite_execute"]
+    assert by_id["api-health-triage"].expect.state is not None
+    api_state = by_id["api-health-triage"].expect.state
+    assert api_state.files == {}
+    assert api_state.files_contain_all["incident.md"] == [
+        "cache",
+        "850",
+        "12",
+        "errors",
+    ]
+    assert api_state.files_max_lines["incident.md"] == 1
+    assert api_state.http is not None
+    assert api_state.http.min_calls == 2
+    assert api_state.http.max_calls == 2
+    assert api_state.http.paths == ["/health", "/metrics"]
+    assert by_id["api-health-triage"].expect.call_order == [
+        "http_request",
+        "http_request",
+        "write_file",
+    ]
     assert by_id["inspect-then-fix"].user_turns[1].startswith("Great.")
     assert len(by_id["api-retry-recovery"].mock_turns) == 2
     assert by_id["api-retry-recovery"].sandbox.http_routes[0].responses[0].status == 500

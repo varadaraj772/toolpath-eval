@@ -170,6 +170,8 @@ def test_assert_state_matches(tmp_path):
         expected = StateExpectation(
             files={"new.txt": "created"},
             files_contain={"keep.txt": "hell"},
+            files_contain_all={"keep.txt": ["HEL", "lo"]},
+            files_max_lines={"keep.txt": 1},
             files_absent=["missing.txt"],
             sqlite=[
                 {
@@ -181,6 +183,28 @@ def test_assert_state_matches(tmp_path):
             http={"min_calls": 1, "max_calls": 1, "paths": ["/health"]},
         )
         assert assert_state_matches(state, expected, sandbox).passed
+
+        missing_fact = StateExpectation(
+            files_contain_all={"keep.txt": ["hello", "absent"]}
+        )
+        result = assert_state_matches(state, missing_fact, sandbox)
+        assert result.passed is False
+        assert "does not contain 'absent'" in result.detail
+        assert result.failure_mode == FailureMode.SANDBOX_STATE_MISMATCH
+
+        missing_file = StateExpectation(
+            files_contain_all={"missing.txt": ["anything"]}
+        )
+        result = assert_state_matches(state, missing_file, sandbox)
+        assert result.passed is False
+        assert "missing file missing.txt" in result.detail
+        assert result.failure_mode == FailureMode.SANDBOX_STATE_MISMATCH
+
+        too_many_lines = StateExpectation(files_max_lines={"keep.txt": 0})
+        result = assert_state_matches(state, too_many_lines, sandbox)
+        assert result.passed is False
+        assert "maximum is 0" in result.detail
+        assert result.failure_mode == FailureMode.SANDBOX_STATE_MISMATCH
 
         broken = StateExpectation(files={"new.txt": "wrong"})
         result = assert_state_matches(state, broken, sandbox)

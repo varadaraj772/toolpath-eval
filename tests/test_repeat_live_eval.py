@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import subprocess
 from argparse import Namespace
 from pathlib import Path
 from types import SimpleNamespace
@@ -406,3 +407,185 @@ def test_live_main_forwards_arguments_without_leaking_api_key(
     summary = json.loads(out.read_text(encoding="utf-8"))
     assert summary["mode"] == "live"
     assert summary["repeat_count"] == 2
+
+
+def _fake_live_runs(
+    monkeypatch,
+    commands: list[list[str]],
+    *,
+    fail_at: int | None = None,
+    write_then_fail_at: int | None = None,
+):
+    def fake_run(command, *, check, cwd, env):
+        commands.append(list(command))
+        call_number = len(commands)
+        if fail_at == call_number:
+            raise subprocess.CalledProcessError(1, command)
+        out = Path(command[command.index("--out") + 1])
+        out.write_text(
+            json.dumps(_result(_two_task_report(run_id=f"run-{call_number}"))),
+            encoding="utf-8",
+        )
+        if write_then_fail_at == call_number:
+            raise subprocess.CalledProcessError(1, command)
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr("benchmarks.repeat_eval.subprocess.run", fake_run)
+
+
+def test_keep_runs_preserves_and_references_individual_reports(
+    monkeypatch, tmp_path
+):
+    commands: list[list[str]] = []
+    _fake_live_runs(monkeypatch, commands)
+    out = tmp_path / "nested" / "aggregate.json"
+
+    code = main(
+        [
+            "--live",
+            "--base-url",
+            BASE_URL,
+            "--model",
+            MODEL,
+            "--repeat",
+            "2",
+            "--keep-runs",
+            "--out",
+            str(out),
+        ]
+    )
+
+    assert code == 0
+    runs_dir = tmp_path / "nested" / "aggregate_runs"
+    assert [path.name for path in sorted(runs_dir.glob("*.json"))] == [
+        "run-1.json",
+        "run-2.json",
+    ]
+    summary = json.loads(out.read_text(encoding="utf-8"))
+    assert summary["retained_reports"]["files"] == [
+        "run-1.json",
+        "run-2.json",
+    ]
+    assert Path(summary["retained_reports"]["directory"]) == runs_dir
+    for path in sorted(runs_dir.glob("*.json")):
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        assert payload["runs"]["live"]["report_hash"]
+
+
+def test_keep_runs_refuses_existing_evidence_directory(monkeypatch, tmp_path):
+    commands: list[list[str]] = []
+    _fake_live_runs(monkeypatch, commands)
+    out = tmp_path / "aggregate.json"
+    runs_dir = tmp_path / "aggregate_runs"
+    runs_dir.mkdir()
+    marker = runs_dir / "run-1.json"
+    marker.write_text("existing evidence", encoding="utf-8")
+
+    with pytest.raises(SystemExit, match="refusing to overwrite"):
+        main(
+            [
+                "--live",
+                "--base-url",
+                BASE_URL,
+                "--model",
+                MODEL,
+                "--repeat",
+                "2",
+                "--keep-runs",
+                "--out",
+                str(out),
+            ]
+        )
+
+    assert commands == []
+    assert marker.read_text(encoding="utf-8") == "existing evidence"
+    assert not out.exists()
+
+
+def test_keep_runs_preserves_completed_reports_on_partial_failure(
+    monkeypatch, tmp_path
+):
+    commands: list[list[str]] = []
+    _fake_live_runs(monkeypatch, commands, fail_at=2)
+    out = tmp_path / "aggregate.json"
+
+    with pytest.raises(subprocess.CalledProcessError):
+        main(
+            [
+                "--live",
+                "--base-url",
+                BASE_URL,
+                "--model",
+                MODEL,
+                "--repeat",
+                "3",
+                "--keep-runs",
+                "--out",
+                str(out),
+            ]
+        )
+
+    runs_dir = tmp_path / "aggregate_runs"
+    assert (runs_dir / "run-1.json").exists()
+    assert not (runs_dir / "run-2.json").exists()
+    assert not (runs_dir / "run-3.json").exists()
+    assert not out.exists()
+
+
+def test_keep_runs_preserves_current_metadata_when_subprocess_fails_after_write(
+    monkeypatch, tmp_path
+):
+    commands: list[list[str]] = []
+    _fake_live_runs(monkeypatch, commands, write_then_fail_at=2)
+    out = tmp_path / "aggregate.json"
+
+    with pytest.raises(subprocess.CalledProcessError):
+        main(
+            [
+                "--live",
+                "--base-url",
+                BASE_URL,
+                "--model",
+                MODEL,
+                "--repeat",
+                "3",
+                "--keep-runs",
+                "--out",
+                str(out),
+            ]
+        )
+
+    runs_dir = tmp_path / "aggregate_runs"
+    assert (runs_dir / "run-1.json").exists()
+    assert (runs_dir / "run-2.json").exists()
+    assert not (runs_dir / "run-3.json").exists()
+    assert not out.exists()
+
+
+def test_without_keep_runs_does_not_create_evidence_directory(
+    monkeypatch, tmp_path
+):
+    commands: list[list[str]] = []
+    _fake_live_runs(monkeypatch, commands)
+    out = tmp_path / "aggregate.json"
+
+    code = main(
+        [
+            "--live",
+            "--base-url",
+            BASE_URL,
+            "--model",
+            MODEL,
+            "--repeat",
+            "2",
+            "--out",
+            str(out),
+        ]
+    )
+
+    assert code == 0
+    assert out.exists()
+    assert not (tmp_path / "aggregate_runs").exists()
+    assert "retained_reports" not in json.loads(
+        out.read_text(encoding="utf-8")
+    )

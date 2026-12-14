@@ -352,6 +352,26 @@ def assert_state_matches(
             problems.append(f"missing file {path}")
         elif fragment not in actual:
             problems.append(f"{path} does not contain {fragment!r}")
+    for raw_path, fragments in expected.files_contain_all.items():
+        path = normalize_path(raw_path)
+        actual = state.files.get(path)
+        if actual is None:
+            problems.append(f"missing file {path}")
+            continue
+        folded = actual.casefold()
+        for fragment in fragments:
+            if fragment.casefold() not in folded:
+                problems.append(f"{path} does not contain {fragment!r}")
+    for raw_path, max_lines in expected.files_max_lines.items():
+        path = normalize_path(raw_path)
+        actual = state.files.get(path)
+        if actual is None:
+            problems.append(f"missing file {path}")
+        elif len(actual.splitlines()) > max_lines:
+            problems.append(
+                f"{path} has {len(actual.splitlines())} lines; "
+                f"maximum is {max_lines}"
+            )
     for raw_path in expected.files_absent:
         path = normalize_path(raw_path)
         if path in state.files:

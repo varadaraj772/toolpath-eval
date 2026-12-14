@@ -125,6 +125,8 @@ class StateExpectation(BaseModel):
 
     files: dict[str, str] = Field(default_factory=dict)
     files_contain: dict[str, str] = Field(default_factory=dict)
+    files_contain_all: dict[str, list[str]] = Field(default_factory=dict)
+    files_max_lines: dict[str, int] = Field(default_factory=dict)
     files_absent: list[str] = Field(default_factory=list)
     sqlite: list[SqlExpectation] = Field(default_factory=list)
     http: HttpExpectation | None = None

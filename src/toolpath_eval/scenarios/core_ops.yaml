@@ -155,9 +155,10 @@ scenarios:
       tools_called: [http_request, write_file]
       call_order: [http_request, http_request, write_file]
       state:
-        files:
-          incident.md: |
-            Diagnosis: cache is down; latency 850 ms with 12 errors.
+        files_contain_all:
+          incident.md: [cache, "850", "12", errors]
+        files_max_lines:
+          incident.md: 1
         http:
           min_calls: 2
           max_calls: 2

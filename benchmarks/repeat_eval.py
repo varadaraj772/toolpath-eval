@@ -16,6 +16,7 @@ import argparse
 import hmac
 import json
 import os
+import shutil
 import statistics
 import subprocess
 import sys
@@ -577,6 +578,36 @@ def aggregate_live_runs(results: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+def _retained_runs_directory(destination: Path) -> Path:
+    return destination.parent / f"{destination.stem}_runs"
+
+
+def _prepare_retained_runs(directory: Path) -> Path:
+    if directory.exists():
+        raise SystemExit(
+            f"refusing to overwrite existing retained run evidence: {directory}"
+        )
+    directory.mkdir(parents=True, exist_ok=False)
+    return directory
+
+
+def _copy_report(source: Path, target: Path) -> None:
+    if target.exists():
+        raise SystemExit(f"refusing to overwrite retained report: {target}")
+    shutil.copy2(source, target)
+
+
+def _retained_report_reference(directory: Path, files: list[Path]) -> dict[str, Any]:
+    try:
+        display_directory = str(directory.relative_to(ROOT))
+    except ValueError:
+        display_directory = str(directory)
+    return {
+        "directory": display_directory,
+        "files": [path.name for path in files],
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repeat", type=int, default=5)
@@ -605,6 +636,14 @@ def main(argv: list[str] | None = None) -> int:
         "--max-swap-growth-mb", type=float, default=DEFAULT_MAX_SWAP_GROWTH_MB
     )
     parser.add_argument("--out", type=Path, default=None)
+    parser.add_argument(
+        "--keep-runs",
+        action="store_true",
+        help=(
+            "Retain each individual run report in <out-stem>_runs. Existing "
+            "retention directories are refused."
+        ),
+    )
     args = parser.parse_args(argv)
     if args.repeat < 1:
         raise SystemExit("--repeat must be at least 1")
@@ -621,6 +660,14 @@ def main(argv: list[str] | None = None) -> int:
     env = os.environ.copy()
     if args.live and args.api_key:
         env["OPENAI_API_KEY"] = args.api_key
+
+    destination = args.out or (DEFAULT_LIVE_OUT if args.live else DEFAULT_OUT)
+    runs_dir: Path | None = None
+    retained: list[Path] = []
+    if args.keep_runs:
+        runs_dir = _prepare_retained_runs(
+            _retained_runs_directory(destination)
+        )
 
     results = []
     with tempfile.TemporaryDirectory(prefix="toolpath-repeat-") as directory:
@@ -655,11 +702,25 @@ def main(argv: list[str] | None = None) -> int:
             )
             if args.limit is not None:
                 command.extend(["--limit", str(args.limit)])
-            subprocess.run(command, check=True, cwd=ROOT, env=env)
+            try:
+                subprocess.run(command, check=True, cwd=ROOT, env=env)
+            except Exception:
+                if runs_dir is not None and run_path.exists():
+                    target = runs_dir / run_path.name
+                    _copy_report(run_path, target)
+                    retained.append(target)
+                raise
+            if runs_dir is not None:
+                target = runs_dir / run_path.name
+                _copy_report(run_path, target)
+                retained.append(target)
             results.append(json.loads(run_path.read_text(encoding="utf-8")))
 
     summary = aggregate_live_runs(results) if args.live else aggregate_runs(results)
-    destination = args.out or (DEFAULT_LIVE_OUT if args.live else DEFAULT_OUT)
+    if runs_dir is not None:
+        summary["retained_reports"] = _retained_report_reference(
+            runs_dir, retained
+        )
     destination.parent.mkdir(parents=True, exist_ok=True)
     destination.write_text(
         json.dumps(summary, indent=2) + "\n", encoding="utf-8"
