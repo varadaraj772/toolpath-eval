@@ -184,7 +184,8 @@ The historical report remains unchanged.
 
 ### 2026-12-14 remediation
 
-Two evidence-backed corrections were implemented after this evaluation:
+Two evidence-backed corrections were implemented after this evaluation in commit
+`4318888` (pushed to `origin/main`):
 
 - `benchmarks/repeat_eval.py` now supports `--keep-runs`. Completed per-repeat reports are
   written to `<out-stem>_runs/`, the aggregate lists them under `retained_reports`, and an
@@ -213,6 +214,63 @@ This is a single affected-scenario check, not a replacement for the historical
 three-repeat aggregate. The premise of the original six-scenario pass rates remains
 unchanged. The new assertion was also covered by unit tests for required fragments,
 case-insensitive matching, line limits, and scenario loading.
+
+### Post-correction three-repeat attempt
+
+The official post-correction command was run:
+
+```bash
+.venv/bin/python benchmarks/repeat_eval.py \
+  --live \
+  --base-url http://localhost:11434/v1 \
+  --model qwen3:8b \
+  --repeat 3 \
+  --limit 6 \
+  --request-timeout 30 \
+  --max-retries 2 \
+  --keep-runs \
+  --out benchmarks/qwen3_8b_repeat3_post_assertion_fix.json
+```
+
+The command exited 0, but the environment could not complete all three repeats:
+
+```text
+run 1: 1/2 completed, aborted: SWAP_GROWTH_EXCEEDED
+run 2: 2/6 completed and passed, complete
+run 3: 1/3 completed, aborted: SWAP_PRESSURE_HIGH
+```
+
+The host had approximately 3.1 GB available RAM and 89.6% swap usage during this attempt.
+The default memory guards were not disabled or weakened, and the 30 s deadline, retry
+limit, model, temperature, and thinking configuration were unchanged. These are
+environmental aborts, not model scores.
+
+The first aggregate written by the pre-abort-aware code reported pass rates
+`50.0% / 33.33% / 33.33%` with mean `38.89%`; that aggregate did not identify the
+completed/partial repeats and must not be treated as a completed evaluation.
+
+The abort-aware aggregation fix is included in the follow-up source commit. Regenerating
+the aggregate from the retained reports produces:
+
+```text
+complete: false
+completed_repeat_count: 1
+aborted_repeats: [1, 3]
+internal_error_repeats: []
+pass_rate values: [50.0, 33.33, 33.33]
+```
+
+Artifacts kept for this attempt:
+
+```text
+benchmarks/qwen3_8b_repeat3_post_assertion_fix.json
+benchmarks/qwen3_8b_repeat3_post_assertion_fix_runs/run-1.json
+benchmarks/qwen3_8b_repeat3_post_assertion_fix_runs/run-2.json
+benchmarks/qwen3_8b_repeat3_post_assertion_fix_runs/run-3.json
+benchmarks/qwen3_8b_repeat3_post_assertion_fix_partial_reaggregated.json
+```
+
+No full post-correction score exists yet.
 
 ### Known limitations and next steps
 

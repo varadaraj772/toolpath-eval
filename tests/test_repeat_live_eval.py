@@ -301,6 +301,23 @@ def test_inconsistent_live_outcomes_are_reported():
     assert summary["all_tasks_consistent"] is False
 
 
+def test_aborted_live_repeats_are_explicitly_flagged():
+    first = _result(_two_task_report(run_id="first"))
+    second = _result(_two_task_report(run_id="second"))
+    second["runs"]["live"]["aborted"] = True
+    second["runs"]["live"]["abort_reason"] = "SWAP_PRESSURE_HIGH"
+    _reseal(second)
+
+    summary = aggregate_live_runs([first, second])
+
+    assert summary["repeat_count"] == 2
+    assert summary["completed_repeat_count"] == 1
+    assert summary["complete"] is False
+    assert summary["aborted_repeats"] == [2]
+    assert summary["internal_error_repeats"] == []
+    assert summary["all_tasks_consistent"] is False
+
+
 def test_missing_usage_is_reported_without_crashing():
     result = _result(_two_task_report(include_usage=False))
     summary = aggregate_live_runs([result])

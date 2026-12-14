@@ -532,6 +532,18 @@ def aggregate_live_runs(results: list[dict[str, Any]]) -> dict[str, Any]:
         else 0.0
     )
 
+    aborted_repeats = [
+        index
+        for index, result in enumerate(results, start=1)
+        if result["runs"]["live"].get("aborted")
+    ]
+    internal_error_repeats = [
+        index
+        for index, result in enumerate(results, start=1)
+        if result["runs"]["live"].get("internal_error")
+    ]
+    complete = not aborted_repeats and not internal_error_repeats
+
     per_task: dict[str, dict[str, Any]] = {}
     for task, item in statistics_by_mode["per_task"].items():
         success_rate = (
@@ -557,6 +569,11 @@ def aggregate_live_runs(results: list[dict[str, Any]]) -> dict[str, Any]:
         "mode": LIVE_MODE,
         "notes": LIVE_NOTES,
         "repeat_count": len(results),
+        "completed_repeat_count": len(results)
+        - len(set(aborted_repeats) | set(internal_error_repeats)),
+        "complete": complete,
+        "aborted_repeats": aborted_repeats,
+        "internal_error_repeats": internal_error_repeats,
         "identity": first,
         "identity_verified": True,
         "model": first.get("models", {}).get("live"),
@@ -569,7 +586,8 @@ def aggregate_live_runs(results: list[dict[str, Any]]) -> dict[str, Any]:
         "tool_calls": statistics_by_mode["tool_calls"],
         "failures": dict(sorted(failures.items())),
         "task_set_stable": statistics_by_mode["task_set_stable"],
-        "all_tasks_consistent": statistics_by_mode["all_tasks_consistent"],
+        "all_tasks_consistent": complete
+        and statistics_by_mode["all_tasks_consistent"],
         "memory_rss_growth_mb": [
             float(result.get("memory", {}).get("rss_growth_mb", 0.0))
             for result in results

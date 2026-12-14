@@ -565,7 +565,7 @@ Observed in this build:
 - `ruff check`: all checks passed.
 - `mypy`: no issues in 11 source files.
 - `pip check`: no broken requirements.
-- `pytest`: 174 passed in about 3.9 seconds on Python 3.12.13.
+- `pytest`: 175 passed in about 4.5 seconds on Python 3.12.13.
 - Coverage: 90.86% total, above the 85% gate.
 - Offline benchmark: 30 trajectories in about 1.0 second.
 - Repeat benchmark: median pass rate and per-task consistency reported separately for
